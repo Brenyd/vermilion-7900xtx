@@ -216,12 +216,12 @@ device, and the boot falls back to the firmware framebuffer.**
   nullarc's install script stages is NullMoth 2.4.1), and Vermilion's executable replaced the one inside it. You need
   an existing `NVMTLDriver.bundle` in `/Library/GPUBundles` before step 5.3 (unverified: a minimal hand-written
   `Info.plist` has not been tested).
-- **`spirv-val`** (SPIRV-Tools). The translator validates every SPIR-V module it produces by running `spirv-val`
-  (`src/translator/translator/src/tools.rs`). It looks in `METAL2VULKAN_SPIRV_VAL` (an absolute path), then
-  `/opt/homebrew/opt/llvm/bin`, `/usr/local/opt/llvm/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, then `PATH`. From
-  the code, a missing `spirv-val` makes the translation return an error (not tested on a machine without it).
-  Homebrew's `spirv-tools` installs it into `/usr/local/bin` on an Intel Mac. Where the reference machine's copy comes
-  from is not recorded (unverified).
+- **`spirv-val`** (SPIRV-Tools) is **not needed at run time.** The plugin calls the translator through `nvmtl_translate`
+  (`src/translator/wrapper/src/lib.rs`), and that path (`translate_native_no_retry*` in
+  `src/translator/translator/src/lib.rs`) never runs `spirv-val`. The reference machine has no `spirv-val` in any of the
+  searched paths and the accelerated desktop works. Only the translator's own library entry points, command-line
+  examples and tests validate with it: install Homebrew's `spirv-tools` (or set `METAL2VULKAN_SPIRV_VAL` to an absolute
+  path) if you run those.
 - **`/Library/GPUBundles/nvmtl/air-opt`**, an LLVM tool from Apple's Metal toolchain. The plugin spawns it only when
   it cannot read a shader's AIR in memory; it is an Apple binary and is not redistributed. Copy it from your own
   Xcode / Metal toolchain if you need it (unverified: how often the fallback is hit, and where the reference
