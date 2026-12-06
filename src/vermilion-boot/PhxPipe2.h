@@ -122,7 +122,8 @@ static constexpr uint32_t kAocHTotal = 0x897;            // CEA 1080p60: the mod
 // boot; only the pipe-0 engine (PhxPipe0.h, gated by debug.phxpipe0_enable) moves it to the second, and then re-baselines
 // this engine's pipe-0 fingerprint itself (rebasePipe0) under the shared busy lock.
 struct P0Mode { uint32_t hTotal, vTotal, hz; };
-static const P0Mode kP0Modes[] = {{0x897, 0x464, 60}, {0x807, 0x44b, 144}};
+// b132: + the 3440x1440 panel on the box (AW3423DWF): the GOP's 60, and the pipe-0 engine's 100 and 165 (PhxPipe0.h uw plans).
+static const P0Mode kP0Modes[] = {{0x897, 0x464, 60}, {0x807, 0x44b, 144}, {0xe0f, 0x5c8, 60}, {0xded, 0x5e5, 100}, {0xe0f, 0x6b4, 165}};
 static constexpr uint32_t kOtg0VTotalReg = 0x04FEF;
 static constexpr uint32_t kUnderflow = 0x70000000u;      // HUBPn_DCHUBP_CNTL.HUBP_UNDERFLOW_STATUS
 static constexpr uint32_t kOdmUnderflowBits = 0x2400u;   // OPTC_UNDERFLOW_OCCURRED_STATUS (sticky) | _CURRENT
@@ -160,6 +161,7 @@ struct State {
     int level;           // highest level passed this boot: 0 none, 1 survey, 2 ping, 3 stream, 4 plane
     int failed;          // a level or an undo failed: only survey (report) and undo remain
     int halted;          // pipe 0 / shared state changed after a write: nothing more until reboot
+    uint32_t p0Sent;     // b133: DMUB commands the pipe-0 DP relink sent on this ring (TRANSMITTER_CONTROL for PHY B only)
     unsigned touched;    // plan entries [0, touched) may have changed the hardware
     int lastLevel, lastRes, lastStep;   // lastStep: plan index, 1000 + undo index, -1 none
     char why[200];
@@ -231,7 +233,7 @@ inline uint32_t p0ModeHz(const Env &e) {
 // The absolute pipe-0 conditions every level starts from.
 inline bool pipe0Abs(const Env &e, const char **why) {
     if (!(rd(e, kOtg0Control) & 1)) { *why = "OTG0 not enabled"; return false; }
-    if (!p0ModeHz(e)) { *why = "OTG0 is not at a known AOC mode (0x897/0x464 1080p60 or, after the pipe-0 engine, 0x807/0x44b 1080p144)"; return false; }
+    if (!p0ModeHz(e)) { *why = "OTG0 is not at a known pipe-0 mode (1080p60 / 1080p144, or 3440x1440 at 60 / 100 / 165)"; return false; }
     if (rd(e, kHubp0Cntl) & kUnderflow) { *why = "HUBP0 underflow status set"; return false; }
     return true;
 }
@@ -416,11 +418,11 @@ inline int execRange(const Env &e, State &st, const Plan &p, int first, int end)
 inline bool dalMinOk(const Plan &p) {
     if (!p.dalMin) return true;
     const uint32_t a = p.dalMin[0], b = p.dalMin[1];
-    return a >> 16 == 8 && b >> 16 == 9 && (a & 0xffff) >= 331 && (a & 0xffff) <= 600 && (b & 0xffff) >= 331 && (b & 0xffff) <= 600;
+    return a >> 16 == 8 && b >> 16 == 9 && (a & 0xffff) >= 331 && (a & 0xffff) <= 1100 && (b & 0xffff) >= 331 && (b & 0xffff) <= 1100;   // b132: up to 1075 (the 2160p60 plan next to 3440x1440@165)
 }
 inline bool staticCheck(const Plan &p, const char **why) {
     if (p.n > kMaxSteps || p.nReq > kMaxReq) { *why = "table larger than the engine"; return false; }
-    if (!dalMinOk(p)) { *why = "the plan's DAL hard mins are not a DISPCLK + DPPCLK pair of 331-600 MHz"; return false; }
+    if (!dalMinOk(p)) { *why = "the plan's DAL hard mins are not a DISPCLK + DPPCLK pair of 331-1100 MHz"; return false; }
     unsigned last = 1;
     for (unsigned i = 0; i < p.n + p.nUndo; i++) {
         const phx_s2_step &s = i < p.n ? p.s[i] : p.undo[i - p.n];
@@ -1018,7 +1020,9 @@ inline int scdcFix(const Env &e, const State &st, const Plan &p, ScdcFix &fx) {
     fx.runs++; fx.lastRc = 0; fx.stray = 0; fx.status = 0; fx.before = fx.after = phxddc::ScdcStatus{};
     if (st.halted) return fixEnd(fx, kFixRefused, "halted earlier in this boot");
     if (st.switching) return fixEnd(fx, kFixRefused, "a pipe-1 mode switch is running");
-    if (st.level != 4 || st.failed || !st.lit || st.lit != p.s) return fixEnd(fx, kFixRefused, "pipe 1 is not lit (plane passed) with the current plan");
+    // b133: also at stream level (3: DPG picture, nothing lit by a plane yet); the OTG1 totals check below ties it to this plan.
+    const bool lit4 = st.level == 4 && st.lit && st.lit == p.s, lit3 = st.level == 3 && !st.lit && st.touched;
+    if (st.failed || !(lit4 || lit3)) return fixEnd(fx, kFixRefused, "pipe 1 is not lit (stream or plane passed) with the current plan");
     const phx_s2_step *s = planScdcStep(p);
     if (!s) return fixEnd(fx, kFixRefused, "the lit plan has no SCDC TMDS_Config step (not an HDMI 2.0 mode: 165 only)");
     uint32_t h = 0, v = 0;
@@ -1241,7 +1245,7 @@ inline const char *c3Gates(const Env &e, State &st, C3 &c, int restartDone, uint
     if (st.halted) return "halted: pipe 0 changed earlier in this boot";
     if (st.dmub.dead) return "debug.phxdmub_dead = 1";
     if (restartDone) return "debug.phxdmub_restart ran in this boot";
-    if (st.dmub.sent != c.sent) return "a DMUB command not from debug.phxc3 was sent in this boot (debug.phxdmub_regtest or the ladder)";
+    if (st.dmub.sent != c.sent + st.p0Sent) return "a DMUB command not from debug.phxc3 or the pipe-0 relink was sent in this boot (debug.phxdmub_regtest or the ladder)";
     if (st.level || st.touched || st.failed || st.switching) return "the pipe-1 ladder already ran in this boot (survey or more)";
     c.otg1Ctl = rd(e, kOtg1Control);
     if (c.otg1Ctl & 1) return "OTG1 enabled (OTG1_OTG_CONTROL OTG_MASTER_EN = 1): needs pipe 1 dark (boot without ~/gpu/phxboot-m7)";
@@ -1405,7 +1409,7 @@ inline int dmubC3(const Env &e, State &st, C3 &c, int mode, int restartDone) {
     uint32_t fp[kNFp], odm0 = 0;
     if (const char *g = c3Gates(e, st, c, restartDone, fp, &odm0)) return c3Refuse(c, g);
     if (mode == 9) {
-        if (st.dmub.sent) return c3Refuse(c, "G3: a DMUB command was already sent in this boot");
+        if (st.dmub.sent != st.p0Sent) return c3Refuse(c, "G3: a DMUB command other than the pipe-0 relink's was already sent in this boot");
         if (const char *g = c3Gates9(e, c)) return c3Refuse(c, g);
         return c3Load(e, st, c, fp, odm0);
     }

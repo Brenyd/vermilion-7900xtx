@@ -8,7 +8,8 @@ void IOAccelPhxNativeClient::scanUnbind() {
         if (!bos[h].scanSlot) continue;
         for (int i = 0; i < kMaxMaps; i++)
             if (maps[i].used && maps[i].handle == h && vmid)
-                owner->vmMap(vmid, maps[i].va, bos[h].md, maps[i].off, maps[i].size);
+                bos[h].vram ? owner->vmMapVram(vmid, maps[i].va, bos[h].vramOff + maps[i].off, maps[i].size)   // b135
+                            : owner->vmMap(vmid, maps[i].va, bos[h].md, maps[i].off, maps[i].size);
         bos[h].scanSlot = 0;
         bos[h].scanVram = 0;
     }

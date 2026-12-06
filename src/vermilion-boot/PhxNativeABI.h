@@ -267,10 +267,16 @@ static_assert(sizeof(struct phxn_info) == 192, "info is 192 B");
 #define PHXN_SCANSLOT_INUSE    (1u << 1)
 #define PHXN_SCANSLOT_REUSABLE (1u << 2)
 #define PHXN_SCANST_RESTORING  (1u << 0)
-/* VRAM byte offsets of the three slots: 24/32/40 MiB, between phxfb's B (16 MiB) and PHX_VRAM_RING_MIN (48 MiB);
- * 8 MiB each, so up to 1920x1080x4. Free only by convention: nothing else may use 0x1800000..0x3000000. */
-#define PHXN_SCAN_SLOT_VRAM(k) (0x1800000ull + (uint64_t)(k) * 0x800000ull)
-#define PHXN_SCAN_SLOT_BYTES   0x800000ull
+/* VRAM byte offsets of the three slots, 20 MiB each (up to 3440x1440x4 = 18.9 MiB; b128, was 8 MiB at 24/32/40 MiB):
+ * 24-44 MiB, 49-69 MiB and 69-89 MiB. They step over the PSP ring's MiB at PHX_VRAM_RING_MIN (48 MiB) and end below
+ * the TMR (96 MiB). The console A at 0 may now reach 24 MiB (phxfb's B at 16 MiB is only used with debug.phxfb_flip).
+ * Slots 1 and 2 take the 64-96 MiB range VermilionAccel's head 1 uses (phxhead.h): do not arm debug.phxhead2 with
+ * this layout. Free only by convention: nothing else may use these ranges. */
+#define PHXN_SCAN_SLOT_BYTES   0x1400000ull
+#define PHXN_SCAN_SLOT_VRAM(k) ((k) == 0 ? 0x1800000ull : 0x3100000ull + (uint64_t)((k) - 1) * PHXN_SCAN_SLOT_BYTES)
+static_assert(PHXN_SCAN_SLOT_VRAM(0) + PHXN_SCAN_SLOT_BYTES <= PHX_VRAM_RING_MIN, "slot 0 ends below the PSP ring");
+static_assert(PHXN_SCAN_SLOT_VRAM(1) >= PHX_VRAM_RING_MIN + 0x100000ull, "slot 1 starts above the PSP ring's MiB");
+static_assert(PHXN_SCAN_SLOT_VRAM(2) + PHXN_SCAN_SLOT_BYTES <= PHX_VRAM_TMR_OFF, "slot 2 ends below the TMR");
 struct phxn_scan_query {
     uint32_t h_active, v_active, h_total, v_total;
     uint32_t pitch_px, hubp_format, sw_mode, otg;

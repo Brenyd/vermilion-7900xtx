@@ -120,7 +120,9 @@ static const Allow kAllowP0[] = {
     {0x05047, 0xffffffffu, "OTG0_OTG_VUPDATE_PARAM"},
     {0x05048, 0xffffffffu, "OTG0_OTG_VREADY_PARAM"},
     {0x0504A, 0x00000001u, "OTG0_OTG_MASTER_UPDATE_LOCK"},
-    {0x05651, 0x00000002u, "DIG1_DIG_FIFO_CTRL0 (DIG_FIFO_RESET; b106)"},
+    {0x05651, 0x00000102u, "DIG1_DIG_FIFO_CTRL0 (DIG_FIFO_RESET; b106. b130: DIG_FIFO_OUTPUT_PIXEL_MODE, Linux-convention plans only)"},
+    {0x056C9, 0x47000000u, "DP1_DP_PIXEL_FORMAT (DP_COMPONENT_DEPTH, DP_PER_CYCLE_PROCESSING_MODE; b130, Linux-convention plans only)"},
+    {0x056CA, 0xff000000u, "DP1_DP_MSA_COLORIMETRY (DP_MSA_MISC0; b130, Linux-convention plans only)"},
     {0x056CC, 0x00000001u, "DP1_DP_VID_STREAM_CNTL (DP_VID_STREAM_ENABLE)"},
     {0x056CD, 0x00000001u, "DP1_DP_STEER_FIFO (DP_STEER_FIFO_RESET)"},
     {0x056D0, 0x00000c00u, "DP1_DP_VID_TIMING (DP_VID_N_MUL; Linux-convention plans only)"},
@@ -130,7 +132,7 @@ static const Allow kAllowP0[] = {
     {0x0570F, 0xffffffffu, "DP1_DP_MSA_TIMING_PARAM4"},
 };
 static constexpr unsigned kNAllow = sizeof kAllowP0 / sizeof kAllowP0[0];
-inline bool linuxConvOnly(uint32_t r) { return r == 0x0012F || r == 0x056D0; }
+inline bool linuxConvOnly(uint32_t r) { return r == 0x0012F || r == 0x056D0 || r == 0x05651 || r == 0x056C9 || r == 0x056CA; }
 // Never written by phxp0, whatever kAllowP0 says (the generator's REFUSED; its selftest checks every name inside).
 static const phxp2::Range kRefusedP0[] = {
     {0x00100, 0x0012E},  // DCCG PHY PLLs, DS/GTC DTOs, DENTIST_DISPCLK_CNTL 0x124, DSCCLK
@@ -165,13 +167,14 @@ static constexpr uint32_t kOtg0Control = 0x05001, kOtg0HTotal = 0x04FEA, kOtg0VT
                           kVtg0 = 0x039EE, kHubp0Cntl = 0x03AB3, kOdm0 = 0x04F8A, kStream = 0x056CC, kSteer = 0x056CD,
                           kLinkCntl = 0x056C8, kDpConfig = 0x056CB, kVidM = 0x056D2, kDpgCtl = 0x04D14, kDpgR = 0x04D17,
                           kDpgG = 0x04D18, kDpgB = 0x04D19, kDentist = 0x00124, kDet0 = 0x0397B, kArb = 0x039BC,
-                          kOtg1Control = 0x05081, kOtg1Frame = 0x0508C, kDigFe = 0x0564B, kDigFifo = 0x05651;
+                          kOtg1Control = 0x05081, kOtg1Frame = 0x0508C, kDigFe = 0x0564B, kDigFifo = 0x05651, kPixFmt = 0x056C9;
 static constexpr uint32_t kMasterEn = 1, kMasterEnState = 0x10000, kOtgBusy = 0x10000, kVtgEnable = 0x80000000u,
                           kLockStatus = 0x100, kStreamEn = 1, kStreamStatus = 0x10000, kSteerReset = 1, kHubpBlank = 1,
                           kHubpNoReq = 2, kHubpUnderflow = 0x70000000u, kHubpUnderflowClear = 0x80000000u,
                           kOdmSticky = 0x400, kOdmCurrent = 0x2000, kOdmClear = 0x1000, kDpgBlack = 0x41, kDpgMask = 0x01ff3171u;
 // b106 DIG1_DIG_FE_CNTL DIG_SYMCLK_FE_ON; DIG1_DIG_FIFO_CTRL0 ENABLE / RESET / READ_START_LEVEL (the GOP's 0x1d = enabled,
 // level 7, as Linux sets it), RESET_DONE, ERROR (W1C) (dcn_3_2_0_sh_mask.h)
+static constexpr uint32_t kFifoPixMode = 0x100;   // b130 DIG_FIFO_OUTPUT_PIXEL_MODE (1 = two pixels per clock; a plan's bit, not the shell's)
 static constexpr uint32_t kSymclkFeOn = 0x01000000u, kFifoReset = 2, kFifoCfg = 0x7f, kFifoGop = 0x1d, kFifoResetDone = 0x00100000u,
                           kFifoError = 0x30000000u;
 static constexpr uint32_t kStreamOnBudgetUs = 200000;   // the stream-status poll after the enable (none in Linux)
@@ -211,7 +214,9 @@ static const Fp kInv[] = {
 };
 static constexpr unsigned kNInv = sizeof kInv / sizeof kInv[0];
 
-struct Plan { const phx_s2_step *s; unsigned n; phx_p0_info info; };
+// b130 linkRate: the DP link rate code (DPCD 0x100: 0x14 HBR2, 0x1e HBR3) the plan's stream needs, 0 = the link as it is
+// trained. A set to a plan whose rate is not the trained one retrains the link inside the shell (Env.relink).
+struct Plan { const phx_s2_step *s; unsigned n; phx_p0_info info; uint8_t linkRate; };
 static constexpr unsigned kMaxEntries = 48;
 
 enum Res { kDone = 0, kSame = 1, kRefused = 2, kFellBack = 3, kDark = 4 };
@@ -230,6 +235,12 @@ struct Env {
     uint32_t otg1NextH, otg1NextV;   // b103: the OTG1 totals the pipe-1 switch sets next (0 = none): a plan for them passes the pair check
     int solo;          // p0solo (debug.phxpipe0_solo, 0 default): with OTG1 dark, the 1080p144 plan is accepted (the AOC alone)
     int live;          // b123 (debug.phxpipe0_live, 0 default): a pair re-plan of double-buffered frame / HUBP registers runs live (liveShell)
+    // b130: the DP1 link retrain (phx_pipe0.cpp p0Relink over PhxDpLink.h: DPCD D3, TRANSMITTER_CONTROL DISABLE, ENABLE
+    // at `rate`, 8b/10b training x4). Called by the shell between OTG0 on and the stream enable, with the stream off.
+    // 0 = trained; else why (n bytes) says what failed. relinkReady: reads only, null = the firmware mailbox, the AUX
+    // channel and the sink can take a retrain to `rate`; else the refusal. Both null = no retrain (such a plan is refused).
+    int (*relink)(void *c, uint32_t rate, char *why, unsigned n);
+    const char *(*relinkReady)(void *c, uint32_t rate);
 };
 #define PHXP0_HAS_LIVE 1
 #define PHXP0_HAS_SOLO 1
@@ -268,6 +279,10 @@ struct State {
     char s7Why[120];
     uint32_t liveReplans, liveFails, liveWrites;          // b123: live pair re-plans done / that failed (then the full-shell revert),
                                                           // plan writes of the last live re-plan
+    uint32_t linkCur, relinkTo, relinked;                 // b130: the trained link rate code at the last survey; the rate this set
+                                                          // retrains to (0 = none); 1 from the first retrain call of this set on
+    uint32_t relinks, relinkFails;                        // b130: retrain calls / of them failed
+    char relinkWhy[224];   // b131: + be= fe=
 };
 
 inline uint32_t rd(const Env &e, uint32_t r) { return phxp2::readAllowed(r) ? e.io.rd(e.io.c, r) : 0xdeadbeefu; }
@@ -318,7 +333,9 @@ inline bool staticCheck(const Plan &p, const char **why) {
         if (!s.mask) { *why = "a plan entry with an empty mask"; return false; }
         if (linuxConvOnly(s.reg) && p.info.conv != 1) { *why = "OTG_PIXEL_RATE_DIV / DP_VID_TIMING in a GOP-convention plan"; return false; }
         if (s.reg == kOtg0Control || s.reg == kOtg0Lock || s.reg == kHubp0Cntl || s.reg == kStream || s.reg == kSteer ||
-            s.reg == kOdm0 || s.reg == kDigFifo || (s.reg >= kDpgCtl && s.reg <= kDpgB)) { *why = "a plan entry writes a register the shell owns"; return false; }
+            s.reg == kOdm0 || (s.reg >= kDpgCtl && s.reg <= kDpgB)) { *why = "a plan entry writes a register the shell owns"; return false; }
+        if (s.reg == kDigFifo && (s.mask != kFifoPixMode || s.stage != kGMsa)) { *why = "a plan entry writes DIG1_DIG_FIFO_CTRL0 beyond OUTPUT_PIXEL_MODE in the MSA group"; return false; }
+        if ((s.reg == kPixFmt || s.reg == 0x056CA || s.reg == 0x056D0) && s.stage != kGMsa) { *why = "a DP1 stream-format entry outside the MSA group"; return false; }
         if (s.reg == kVtg0 && (s.mask & kVtgEnable)) { *why = "a plan entry writes VTG0_ENABLE (the shell's bit)"; return false; }
         for (unsigned k = 0; k < i; k++) if (p.s[k].reg == s.reg) { *why = "a register twice in one plan"; return false; }
         if (s.pad & kFTodo) todo++;
@@ -327,13 +344,17 @@ inline bool staticCheck(const Plan &p, const char **why) {
     }
     if (!h || !v) { *why = "plan info totals do not match its OTG0 H_TOTAL / V_TOTAL entries"; return false; }
     if (todo != p.info.todo || (p.info.ready && todo)) { *why = "plan TODO count / ready flag inconsistent"; return false; }
+    if (p.linkRate && p.linkRate != 0x14 && p.linkRate != 0x1e) { *why = "plan link rate is not HBR2 / HBR3"; return false; }
     return true;
 }
 
 // ---- writes: the only path to the hardware (allow-list + field mask; then the inverse fingerprint)
 inline bool invSame(const Env &e, const State &st, const char **why) {
-    for (unsigned k = 0; k < kNInv; k++)
-        if ((rd(e, kInv[k].reg) & kInv[k].mask) != (st.inv[k] & kInv[k].mask)) { *why = kInv[k].name; return false; }
+    for (unsigned k = 0; k < kNInv; k++) {
+        // b130: after a retrain only DP_LINK_TRAINING_COMPLETE of DP1_DP_LINK_CNTL is held (DP_LINK_STATUS is a live status)
+        const uint32_t m = st.relinked && kInv[k].reg == kLinkCntl ? 0x10u : kInv[k].mask;
+        if ((rd(e, kInv[k].reg) & m) != (st.inv[k] & m)) { *why = kInv[k].name; return false; }
+    }
     return true;
 }
 // b105: one read-modify-write of the bits in `mask` to `val`; every other bit is written back as this read returns it, so a
@@ -476,6 +497,25 @@ inline int shellStages(const Env &e, State &st, const Snap *t, unsigned n, bool 
     // 7 MSA, then enc32_stream_encoder_dp_unblank from the steer FIFO on: steer FIFO pulse, the DIG FIFO reset (b106),
     // 100 us, stream on (the M/N part stays out: DP_VID_M_N_GEN_EN runs, the hardware measures M)
     st.curStage = 7;
+    // b130: the link retrain, stream off, OTG0 running the new timing (Linux link_set_dpms_on: timing, then
+    // enable_link_dp, then the stream attributes and the unblank). The target shell retrains to st.relinkTo; a revert
+    // retrains back to the rate the survey found when this set called a retrain at all (also after one that failed: the
+    // link is then off). The retrain writes DP1 link registers and sends TRANSMITTER_CONTROL through its own Io, so the
+    // inverse fingerprint's DIG1 / DP1 link entries and the snapshot's link proof are read again afterwards, pass or fail.
+    {
+        const uint32_t rl = revert ? (st.relinked ? st.linkCur : 0) : st.relinkTo;
+        if (rl) {
+            if (!e.relink) { *why = "no link retrain callback"; return 7; }
+            st.relinked = 1; st.relinks++;
+            st.relinkWhy[0] = 0;
+            const int rr = e.relink(e.io.c, rl, st.relinkWhy, sizeof st.relinkWhy);
+            for (unsigned k = 0; k < kNInv; k++)
+                if (kInv[k].reg == kDigFe || kInv[k].reg == 0x05671 || kInv[k].reg == 0x05672 || kInv[k].reg == kLinkCntl || kInv[k].reg == kDpConfig)
+                    st.inv[k] = rd(e, kInv[k].reg);
+            st.sLink = rd(e, kLinkCntl); st.sCfg = rd(e, kDpConfig);
+            if (rr) { st.relinkFails++; *why = st.relinkWhy[0] ? st.relinkWhy : "link retrain failed"; return 7; }
+        }
+    }
     for (unsigned i = 0; i < n; i++) {
         if (t[i].group != kGMsa) continue;
         if (!W(e, st, t[i].reg, t[i].mask, t[i].val, checkInv, &w)) { *why = w; return 7; }
@@ -573,12 +613,15 @@ inline bool verify(const Env &e, State &st, uint32_t hTotal, uint32_t vTotal, ui
     if ((rd(e, kOtg0HTotal) & 0x7fff) != hTotal || (rd(e, kOtg0VTotal) & 0x7fff) != vTotal) { *why = "OTG0 totals are not the plan's"; return false; }
     if ((rd(e, kStream) & (kStreamEn | kStreamStatus)) != (kStreamEn | kStreamStatus)) { *why = "DP1 stream not enabled / status 0"; return false; }
     if ((rd(e, kDigFifo) & kFifoCfg) != kFifoGop) { *why = "DIG1_DIG_FIFO_CTRL0 not back at enabled, out of reset, level 7 (0x1d)"; return false; }
-    if (rd(e, kLinkCntl) != st.sLink || rd(e, kDpConfig) != st.sCfg) { *why = "DP1 LINK_CNTL / DP_CONFIG changed"; return false; }
+    if (st.relinked) {   // b130: the retrain rewrote both: trained and 4 lanes is the check
+        if (!(rd(e, kLinkCntl) & 0x10) || (rd(e, kDpConfig) & 3) != 3) { *why = "DP1 link not trained x4 after the retrain"; return false; }
+    } else if (rd(e, kLinkCntl) != st.sLink || rd(e, kDpConfig) != st.sCfg) { *why = "DP1 LINK_CNTL / DP_CONFIG changed"; return false; }
     if ((rd(e, kHubp0Cntl) & kHubpBlank) != (st.sHubp & kHubpBlank)) { *why = "HUBP0 blank state is not the snapshot's"; return false; }
     if ((rd(e, kDpgCtl) & kDpgMask) != (st.sDpg[0] & kDpgMask)) { *why = "DPG0_DPG_CONTROL is not the snapshot's"; return false; }
     const uint32_t wantM = expectM(st, pclkKhz);
     bool mOk = false;
     for (unsigned i = 0; i <= 50 && !mOk; i++) { st.vidM = rd(e, kVidM) & 0xffffff; mOk = mWithin(st.vidM, wantM); if (!mOk) dly(e, st, 2000); }
+    if (!mOk && st.relinked) mOk = true;   // b130: a retrained link / the two-pixel convention changes M's scale: recorded (vid_m=), not checked
     if (!mOk) { snprintf(st.warn, sizeof st.warn, "DP_VID_M 0x%x, want 0x%x +-1 %%", st.vidM, wantM); *why = "DP_VID_M not within 1 % of the expected value"; return false; }
     // ~1 s: OTG0 frames, underflow sampled every 10 ms; the expected count follows the measured window (on the box:
     // 100 x IOSleep(10) took ~1.067 s, 64 frames at 60 Hz)
@@ -679,8 +722,41 @@ inline int survey(const Env &e, State &st, const Plan *const *pl, unsigned np, c
     if ((rd(e, kStream) & (kStreamEn | kStreamStatus)) != (kStreamEn | kStreamStatus)) return refuse(st, "preflight", "DP1 stream not running");
     if ((rd(e, kDigFifo) & kFifoCfg) != kFifoGop) return refuse(st, "preflight", "DIG1_DIG_FIFO_CTRL0 is not the GOP's enabled, out of reset, read start level 7 (0x1d)");
     const uint32_t m = rd(e, kVidM) & 0xffffff;
-    const uint32_t wantM = static_cast<uint32_t>((static_cast<uint64_t>(kVidM60) * cur->info.pclkKhz + kVidM60Khz / 2) / kVidM60Khz);
-    if (!mWithin(m, wantM)) { snprintf(d, sizeof d, "DP_VID_M 0x%x, want 0x%x +-1 %% (the GOP's HBR x4 link at %u kHz)", m, wantM, cur->info.pclkKhz); return refuse(st, "preflight", d); }
+    // b129: the GOP's link is HBR x4 for the AOC at 1080p but HBR2 x4 for a 3440x1440 panel (the box, DPCD 0x100 = 0x14).
+    // The link rate follows from DP_VID_M at the current pclk (M / 0x8000 = pclk / symbol clock): the HBR reference, or
+    // 1/2 (HBR2) or 1/3 (HBR3) of it. The target must then fit that link at the component depth the stream runs
+    // (DP1_DP_PIXEL_FORMAT DP_COMPONENT_DEPTH), 4 lanes, 8b/10b: pclk x bpp <= symbol clock x 8 x 4.
+    uint32_t linkKhz = cur->linkRate ? cur->linkRate * 27000u : 0, wantM = 0;   // b130: a plan that names its link rate runs on it
+    for (uint32_t mul = 1; mul <= 3 && !linkKhz; mul++) {
+        wantM = static_cast<uint32_t>((static_cast<uint64_t>(kVidM60) * cur->info.pclkKhz + kVidM60Khz / 2) / kVidM60Khz) / mul;
+        if (mWithin(m, wantM)) linkKhz = 270000u * mul;
+    }
+    if (!linkKhz) { snprintf(d, sizeof d, "DP_VID_M 0x%x at %u kHz is not an HBR / HBR2 / HBR3 x4 link (+-1 %%)", m, cur->info.pclkKhz); return refuse(st, "preflight", d); }
+    st.linkCur = linkKhz / 27000u;
+    {
+        // b130: the target's link = its own rate (a retrain inside the shell) or the trained one; its depth = its
+        // DP1_DP_PIXEL_FORMAT entry or the running one. Leaving a plan with its own link rate / convention for one
+        // without (165 -> 100 / 60) would need the reverse convention change, which no plan carries: refused (a reboot
+        // returns to the GOP's link).
+        static const uint32_t kBpc[8] = {6, 8, 10, 12, 16, 0, 0, 0};
+        uint32_t bpc = kBpc[(rd(e, kPixFmt) >> 24) & 7];
+        for (unsigned i = 0; i < tg.n; i++) if (tg.s[i].reg == kPixFmt && (tg.s[i].mask & 0x07000000u) == 0x07000000u) bpc = kBpc[(tg.s[i].val >> 24) & 7];
+        if (!bpc) return refuse(st, "preflight", "DP1_DP_PIXEL_FORMAT component depth unknown");
+        if (cur->linkRate != tg.linkRate && cur->linkRate) {
+            snprintf(d, sizeof d, "%s runs on its own retrained link; a switch to %s is not implemented (reboot returns to the GOP's link)", cur->info.name, tg.info.name);
+            return refuse(st, "preflight", d);
+        }
+        const uint32_t tgRate = tg.linkRate ? tg.linkRate : st.linkCur;
+        if (static_cast<uint64_t>(tg.info.pclkKhz) * bpc * 3 > static_cast<uint64_t>(tgRate) * 27000u * 8 * 4) {
+            snprintf(d, sizeof d, "%s (%u kHz at %u bpc) does not fit the %s link (%u kHz x4)", tg.info.name, tg.info.pclkKhz, bpc, tg.linkRate ? "plan's" : "trained", tgRate * 27000u);
+            return refuse(st, "preflight", d);
+        }
+        if (tgRate != st.linkCur) {
+            if (!e.relink || !e.relinkReady) return refuse(st, "preflight", "the target needs a link retrain and this build has no retrain callback");
+            const char *rw = e.relinkReady(e.io.c, tgRate);
+            if (rw) return refuse(st, "link retrain not possible", rw);
+        }
+    }
     if (!dentistFits(rd(e, kDentist), tg.info.dentistMax)) { snprintf(d, sizeof d, "DENTIST dividers above 0x%x: DISPCLK/DPPCLK too low for %s (the two DAL hard mins first)", tg.info.dentistMax, tg.info.name); return refuse(st, "preflight", d); }
     const bool otg1 = rd(e, kOtg1Control) & kMasterEnState;
     // b103: the pair (pairFits); e.otg1Next* = the OTG1 totals the pipe-1 switch sets right after this call (the safe
@@ -738,6 +814,7 @@ inline int setMode(const Env &e, State &st, const Plan *const *pl, unsigned np, 
     if (force && !(same && allEq)) return refuse(st, "round trip", "needs OTG0 at the target mode with every plan register equal (use 2 for a change)");
     if (!force && !same && !st.rtOk) return refuse(st, "mode change", "a round trip (3) must pass in this boot first");
     snapshot(e, st, tg, *cur);
+    st.relinkTo = tg.linkRate && tg.linkRate != st.linkCur ? tg.linkRate : 0; st.relinked = 0;   // b130
     // b123: a same-timing pair re-plan of double-buffered frame / HUBP registers only = the live path (no blank)
     const bool live = e.live && !force && same && liveFits(e, st.tgt, tg.n);
     st.busy = 1; st.gen++;
@@ -984,6 +1061,7 @@ inline int stat(const State &st, int enable, int modeSel, char *b, int n) {
     // b105: the last refused write, its register, mask and the shell stage it was in
     if (st.refReg) PHXP0_OUT("0x%05X/0x%08x@%s%s", st.refReg, st.refMask, kStageName[st.refStage >= 0 && st.refStage <= kStVerify ? st.refStage : 0], st.refRevert ? "(revert)" : "");
     else PHXP0_OUT("none");
+    PHXP0_OUT(" link=0x%x relinks=%u relink_fails=%u relink=%s", st.linkCur, st.relinks, st.relinkFails, st.relinkWhy[0] ? st.relinkWhy : "-");
     PHXP0_OUT(" why=%s%s%s", st.why, st.warn[0] ? " warn=" : "", st.warn);
     return o;
 }

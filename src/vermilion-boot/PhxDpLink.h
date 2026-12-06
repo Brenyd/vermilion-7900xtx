@@ -42,6 +42,11 @@ static constexpr Conn kConns[] = {
 };
 static constexpr unsigned kNConns = sizeof kConns / sizeof kConns[0];
 // DP B (DIG1 / PHY B) is the GOP's pipe 0 and HDMI D (DIG3 / PHY D) is pipe 1: never in kConns, so never driven here.
+// b130: kConnB = DP B on the box (the AW3423DWF: DIG1 / PHY B / HPD2 / AUX2, hpdsel 3; Linux trace T1: TRANSMITTER_CONTROL
+// 00000001 .. f4130003). Not in kConns: only the pipe-0 engine's link retrain (phx_pipe0.cpp p0Relink) names it, to move
+// the GOP's HBR2 link to HBR3 for 3440x1440@165.
+static constexpr Conn kConnB = {"DP-B", 1, 1, 2, 2, 3};
+inline constexpr bool isConnB(const Conn &c) { return c.dig == 1 && c.phy == 1 && c.hpd == 2 && c.aux == 2 && c.hpdsel == 3; }
 inline const Conn *connByDig(unsigned dig) {
     for (const Conn &c : kConns) if (c.dig == dig) return &c;
     return nullptr;
@@ -107,7 +112,7 @@ static_assert(beCntl(kConns[1], false) == 0x40000000u && beCntl(kConns[1], true)
               beCntl(kConns[0], true) == 0x30000100u, "BE_CNTL = trace (DP E) / snap (DP A)");
 
 // ---- link rates, caps, link choice ------------------------------------------------------------------------------------
-enum : uint8_t { kRbr = 0x06, kHbr = 0x0a, kHbr2 = 0x14 };
+enum : uint8_t { kRbr = 0x06, kHbr = 0x0a, kHbr2 = 0x14, kHbr3 = 0x1e };   // b130: HBR3 (8.1 Gbit/s, symclk 81000)
 struct Link { uint8_t rate, lanes; };
 inline constexpr uint32_t symclk10k(uint8_t rate) { return rate * 2700u; }   // RBR 16200, HBR 27000, HBR2 54000
 inline constexpr uint64_t linkKbps(Link l) { return static_cast<uint64_t>(l.rate) * 270000u * 8u / 10u * l.lanes; }
@@ -156,9 +161,10 @@ inline bool txAllowed(const uint32_t c[16], const Conn &k, const char **why) {
     const char *w = nullptr;
     const uint32_t phy = c[1] & 0xff, act = (c[1] >> 8) & 0xff, b2 = (c[1] >> 16) & 0xff, lanes = c[1] >> 24;
     const uint32_t hs = c[3] & 0xff, fe = (c[3] >> 8) & 0xff, b10 = (c[3] >> 16) & 0xff, b11 = c[3] >> 24;
-    const bool rateOk = c[2] == symclk10k(kRbr) || c[2] == symclk10k(kHbr) || c[2] == symclk10k(kHbr2);
+    const bool rateOk = c[2] == symclk10k(kRbr) || c[2] == symclk10k(kHbr) || c[2] == symclk10k(kHbr2) ||
+                        (c[2] == symclk10k(kHbr3) && isConnB(k));   // b130: HBR3 only on DP B (the retrain)
     if (c[0] != kTxHdr) w = "not TRANSMITTER_CONTROL (128/1, 60 bytes)";
-    else if (phy != k.phy || (phy != 0 && phy != 4)) w = "PHY not this connector's (never PHY B / PHY D)";
+    else if (phy != k.phy || (phy != 0 && phy != 4 && !(phy == 1 && isConnB(k)))) w = "PHY not this connector's (never PHY D; PHY B only as kConnB)";
     else if (hs != k.hpdsel) w = "hpdsel not this connector's";
     else if (fe != 0) w = "digfe_sel not 0";
     else if (act == kTxEnable) {

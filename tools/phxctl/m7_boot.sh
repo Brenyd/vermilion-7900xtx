@@ -91,6 +91,15 @@ setup165() {
   if dal_min 0x00080187 && dal_min 0x00090187 && W debug.phxpipe2_mode=165; then
     echo "m7: $(date '+%T') pipe 1 at 165 Hz: DISPCLK/DPPCLK hard min 391 MHz, debug.phxpipe2_mode 165"
   else echo "m7: 165 Hz setup refused (PhxBringup older than b108, or a DAL min refused): the 144 setup"; setup144; fi; }
+# 4K (12-05, kext b134+, PhxAccel of 12-05+): ~/gpu/phxboot-m7-rate = 2160 = the LG at 3840x2160@60 on HDMI (the 2160p60
+# plan, SCDC scrambling in the plan; needs the PHY D load = C3, on by default) next to the 3440x1440 panel. The DAL hard
+# mins are 1075 MHz (Linux state A; uwrate.sh already sent them for 165). bind then starts head 1 at 3840x2160 (only
+# with debug.phxscan 0: the plugin's GPU present would put head 1's frames on head 0) on the copy path (no double buffer:
+# the 4K surface takes head 1's whole VRAM window). Any refusal = one monitor.
+setup2160() {
+  if dal_min 0x00080433 && dal_min 0x00090433 && W debug.phxpipe2_mode=2160; then
+    echo "m7: $(date '+%T') pipe 1 at 3840x2160@60: DISPCLK/DPPCLK hard min 1075 MHz, debug.phxpipe2_mode 2160"
+  else W debug.phxpipe2_mode=60; echo "m7: 2160 setup refused (PhxBringup older than b132, or a DAL min refused): 60 Hz plan"; fi; }
 # survey -> ping -> stream; 0 lit, 1 survey refused (nothing written), 2 a level failed (undone)
 ladder() {
   W debug.phxpipe2=1 || { echo "m7: survey refused ($(last)): one monitor"; return 1; }
@@ -141,7 +150,8 @@ light)
   case "$RATE" in
   165) if [ "${DIRECT165:-}" = 1 ]; then setup165
        else echo "m7: 165 Hz asked: lit at 144 first, 165 after the Acer's SCDC lock (FS-2, in bind)"; setup144; fi ;;
-  144) setup144 ;; esac
+  144) setup144 ;;
+  2160) setup2160 ;; esac
   # survey reads only: a refusal (no Acer on HDMI, pipe 1 in use) leaves nothing to undo
   m=$(S debug.phxpipe2_mode); ladder; lr=$?   # m before the ladder: its undo writes debug.phxpipe2_mode=60
   if [ $lr != 0 ] && [ "$m" = 165 ]; then   # the 165 ladder did not light pipe 1: once at 144
@@ -149,11 +159,17 @@ light)
     W debug.phxpipe2_mode=60; setup144; ladder; lr=$?
   fi
   [ $lr = 0 ] || exit 1
+  [ "$(S debug.phxpipe2_mode)" = 2160 ] && echo "m7: $(date '+%T') 4K sink: $(scdc | cut -c1-120)"
   if out=$($PHASE 2>&1); then printf '%s\n' "$out" | sed "s/^/m7: $(date '+%T') /"
   else printf '%s\n' "$out" | sed "s/^/m7: $(date '+%T') /"; echo "m7: $(date '+%T') pipe 1 lit, phase NOT aligned"; exit 3; fi ;;
 bind)
   [ "$(S debug.phxhead2)" = NA ] && fail "no debug.phxhead2 (PhxAccel older than m7head2)"
   plane1920=0
+  if [ "$(S debug.phxpipe2_mode)" = 2160 ]; then
+    [ "$(S debug.phxscan)" = 0 ] || fail "4K head 1 needs debug.phxscan 0 (GPU present would show head 1's frames on head 0)"
+    W debug.phxfb1_w=3840 && W debug.phxfb1_h=2160 && W debug.phxfb1_force=1 || fail "head 1 3840x2160 sysctls refused"
+    H1=""; echo "m7: $(date '+%T') head 1 asked at 3840x2160"
+  fi
   case "$H1" in
   "") ;;
   plan) plane1920=1 ;;
@@ -189,11 +205,28 @@ bind)
   [ "$MODES" = 1 ] && echo "m7: head 1 modes: $(S debug.phxfb1_nmodes) listed, current id $(S debug.phxfb1_mode)"
   level 4 plane
   [ "$(S debug.phxfb1_scan)" = 1 ] || echo "m7: note: debug.phxfb1_scan $(S debug.phxfb1_scan) (reads on the next head-1 tick)"
-  case "$(S debug.phxpipe2_mode)" in 144|165) det99 ;; esac
+  case "$(S debug.phxpipe2_mode)" in 144|165|2160) det99 ;; esac
   if W debug.phxfb1_flip=1; then echo "m7: $(date '+%T') head 1 double buffer on"
   else echo "m7: $(date '+%T') debug.phxfb1_flip=1 refused: head 1 stays on the copy (tears while dragging)"; fi
   resolve_rate >/dev/null
   if [ "$RATE" = 165 ] && [ "${DIRECT165:-}" != 1 ]; then fs2_165; fi ;;
 undo) undo ;;
+keep)
+  # 12-05 (seen on the box, 4K boot): the LG clears its SCDC TMDS_Config some time after the stream starts (asleep at
+  # boot, or after its own standby) and then shows "no signal" on a scrambled 594 MHz stream; debug.phxscdc_fix (kext
+  # b133+) re-writes it with the stream running. Runs until the boot daemon ends: every KEEP_S seconds, only while pipe 1
+  # is lit with the 2160 plan; one DC_I2C read per round, a write only when TMDS_Config reads 0x00. Logs changes only.
+  n=0
+  while :; do
+    $SLEEP "${M7_KEEP_S:-3}"
+    [ "$(S debug.phxpipe2_mode)" = 2160 ] || continue
+    case "$(S debug.phxpipe2)" in 3|4) ;; *) continue ;; esac
+    s=$(scdc)
+    case "$s" in *rc=0*tmds_config=0x00*)
+      W debug.phxscdc_fix=1; n=$((n + 1))
+      echo "m7: $(date '+%T') keep: the 4K sink had lost TMDS_Config: re-written (#$n): $(S debug.phxscdc_fix_stat | sed -n '1s/ runs=.*//p')" ;;
+    esac
+    [ "${M7_KEEP_ONCE:-0}" = 1 ] && break
+  done ;;
 *) sed -n '3,14p' "$0"; exit 2 ;;
 esac

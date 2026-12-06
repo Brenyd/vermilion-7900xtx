@@ -101,7 +101,7 @@ void PhxBringup::stop(IOService *provider) {
     if (gFdPage && !gFdOn) { gFdPage->complete(); gFdPage->release(); gFdPage = nullptr; }
     gRecOn = 0;   // b127: no recovery from a waiter that outlives the service
     if (gSysctlUp) {
-        sysctl_unregister_oid(&sysctl__debug_phxbos_flush); sysctl_unregister_oid(&sysctl__debug_phxwait_spin_us); sysctl_unregister_oid(&sysctl__debug_phxbo_zero); sysctl_unregister_oid(&sysctl__debug_phxgva); sysctl_unregister_oid(&sysctl__debug_phxih); sysctl_unregister_oid(&sysctl__debug_phxih_stat); sysctl_unregister_oid(&sysctl__debug_phxeopirq); sysctl_unregister_oid(&sysctl__debug_phxih_vram); sysctl_unregister_oid(&sysctl__debug_phxirq); sysctl_unregister_oid(&sysctl__debug_phxirq_stat); sysctl_unregister_oid(&sysctl__debug_phxwait_irq); sysctl_unregister_oid(&sysctl__debug_phxwait_stat); sysctl_unregister_oid(&sysctl__debug_phxwait_lat); sysctl_unregister_oid(&sysctl__debug_phxwait_irq_dl_us); sysctl_unregister_oid(&sysctl__debug_phxvcn); sysctl_unregister_oid(&sysctl__debug_phxvcn_stat); sysctl_unregister_oid(&sysctl__debug_phxmmvm); sysctl_unregister_oid(&sysctl__debug_phxmmvm_stat); sysctl_unregister_oid(&sysctl__debug_phxfaultdef); sysctl_unregister_oid(&sysctl__debug_phxfaultdef_fill); sysctl_unregister_oid(&sysctl__debug_phxfaultdef_stat); sysctl_unregister_oid(&sysctl__debug_phxrecover); sysctl_unregister_oid(&sysctl__debug_phxrecover_ms); sysctl_unregister_oid(&sysctl__debug_phxrecover_stat); sysctl_unregister_oid(&sysctl__debug_phxbo_stats); sysctl_unregister_oid(&sysctl__debug_phxwait_step_us); sysctl_unregister_oid(&sysctl__debug_phxwait_scoped); sysctl_unregister_oid(&sysctl__debug_phxwait_scoped_stat); sysctl_unregister_oid(&sysctl__debug_phxscan_latchfix); sysctl_unregister_oid(&sysctl__debug_phxscan_race_stat); sysctl_unregister_oid(&sysctl__debug_phxdal_dead); sysctl_unregister_oid(&sysctl__debug_phxdal_stat);
+        sysctl_unregister_oid(&sysctl__debug_phxbos_flush); sysctl_unregister_oid(&sysctl__debug_phxwait_spin_us); sysctl_unregister_oid(&sysctl__debug_phxbo_zero); sysctl_unregister_oid(&sysctl__debug_phxvram); sysctl_unregister_oid(&sysctl__debug_phxvram_stat); sysctl_unregister_oid(&sysctl__debug_phxgva); sysctl_unregister_oid(&sysctl__debug_phxih); sysctl_unregister_oid(&sysctl__debug_phxih_stat); sysctl_unregister_oid(&sysctl__debug_phxeopirq); sysctl_unregister_oid(&sysctl__debug_phxih_vram); sysctl_unregister_oid(&sysctl__debug_phxirq); sysctl_unregister_oid(&sysctl__debug_phxirq_stat); sysctl_unregister_oid(&sysctl__debug_phxwait_irq); sysctl_unregister_oid(&sysctl__debug_phxwait_stat); sysctl_unregister_oid(&sysctl__debug_phxwait_lat); sysctl_unregister_oid(&sysctl__debug_phxwait_irq_dl_us); sysctl_unregister_oid(&sysctl__debug_phxvcn); sysctl_unregister_oid(&sysctl__debug_phxvcn_stat); sysctl_unregister_oid(&sysctl__debug_phxmmvm); sysctl_unregister_oid(&sysctl__debug_phxmmvm_stat); sysctl_unregister_oid(&sysctl__debug_phxfaultdef); sysctl_unregister_oid(&sysctl__debug_phxfaultdef_fill); sysctl_unregister_oid(&sysctl__debug_phxfaultdef_stat); sysctl_unregister_oid(&sysctl__debug_phxrecover); sysctl_unregister_oid(&sysctl__debug_phxrecover_ms); sysctl_unregister_oid(&sysctl__debug_phxrecover_stat); sysctl_unregister_oid(&sysctl__debug_phxbo_stats); sysctl_unregister_oid(&sysctl__debug_phxwait_step_us); sysctl_unregister_oid(&sysctl__debug_phxwait_scoped); sysctl_unregister_oid(&sysctl__debug_phxwait_scoped_stat); sysctl_unregister_oid(&sysctl__debug_phxscan_latchfix); sysctl_unregister_oid(&sysctl__debug_phxscan_race_stat); sysctl_unregister_oid(&sysctl__debug_phxdal_dead); sysctl_unregister_oid(&sysctl__debug_phxdal_stat);
         sysctl_unregister_oid(&sysctl__debug_phxbos_flush_bytes);
         sysctl_unregister_oid(&sysctl__debug_phxvm);
         sysctl_unregister_oid(&sysctl__debug_phxpt_reclaim);
@@ -203,10 +203,19 @@ void PhxBringup::readFbLayout() {
     setProperty("phx-fb-mc-base", fbMcBase, 64);
     setProperty("phx-fb-size", fbSize, 64);
     setProperty("phx-fb-phys", fbPhys, 64);
+    if (!gVramPool && fbPhys == 0 && fbSize > kVramPoolLo + kVramPoolTopKeep + (1024ull << 20)) {   // b135
+        gVramPoolBytes = fbSize - kVramPoolTopKeep - kVramPoolLo;
+        if ((gVramPool = IORangeAllocator::withRange(0, PAGE_SIZE, 0, IORangeAllocator::kLocking)))
+            gVramPool->deallocate(kVramPoolLo, gVramPoolBytes);
+        else
+            gVramPoolBytes = 0;
+        setProperty("phx-vram-pool", gVramPoolBytes, 64);
+    }
     // About This Mac / System Information name the GPU from the PCI device's "model" and size its memory from
     // "VRAM,totalMB"; without them the 780M read "Display, 15 MB" (the boot framebuffer). The name follows the PCI
     // revision as in libdrm's amdgpu.ids (744C: C8 XTX, CC XT, CE GRE, CF 7900M); any other revision keeps the XT name.
     const char *model = "AMD Radeon RX 7900 XT";
+    pciIdRevV = (static_cast<uint32_t>(pci->configRead16(kIOPCIConfigDeviceID)) << 16) | pci->configRead8(kIOPCIConfigRevisionID);   // b136
     switch (pci->configRead8(kIOPCIConfigRevisionID)) {
         case 0xC8: model = "AMD Radeon RX 7900 XTX"; break;
         case 0xCE: model = "AMD Radeon RX 7900 GRE"; break;

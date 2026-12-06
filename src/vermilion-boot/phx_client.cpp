@@ -73,6 +73,7 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
         sysctl_register_oid(&sysctl__debug_phxbos_flush);
         sysctl_register_oid(&sysctl__debug_phxwait_spin_us);
         sysctl_register_oid(&sysctl__debug_phxbo_zero);
+        sysctl_register_oid(&sysctl__debug_phxvram); sysctl_register_oid(&sysctl__debug_phxvram_stat);   // b135
         sysctl_register_oid(&sysctl__debug_phxgva);
         sysctl_register_oid(&sysctl__debug_phxih);
         sysctl_register_oid(&sysctl__debug_phxih_stat);
@@ -199,7 +200,7 @@ void IOAccelPhxNativeClient::freeAll() {
     if (!bos)
         return;
     for (uint32_t h = 1; h < PHXN_MAX_BOS; h++)
-        if (bos[h].md) {
+        if (bos[h].used()) {
             const Bo &b = bos[h];
             OSAddAtomic64(-static_cast<SInt64>(b.size), &gBoBytes[b.host ? 3 : b.domain == 2 ? 2 : (b.bits & PHXN_PLACED_HI_POOL) ? 1 : 0]);
             boRelease(bos[h]);
@@ -250,7 +251,7 @@ void IOAccelPhxNativeClient::free() {
 }
 
 IOAccelPhxNativeClient::Bo *IOAccelPhxNativeClient::findBo(uint32_t h) {
-    if (h == 0 || h >= PHXN_MAX_BOS || !bos[h].md || bos[h].freeSeq)
+    if (h == 0 || h >= PHXN_MAX_BOS || !bos[h].used() || bos[h].freeSeq)
         return nullptr;
     return &bos[h];
 }
@@ -261,6 +262,11 @@ IOReturn IOAccelPhxNativeClient::clientMemoryForType(UInt32 type, IOOptionBits *
     if (!b) {
         IOLockUnlock(lock);
         return kIOReturnNotFound;
+    }
+    if (!b->md) {   // b135: card memory outside BAR0, no CPU view
+        OSIncrementAtomic64(&gVramBoCpuRefused);
+        IOLockUnlock(lock);
+        return kIOReturnNotPermitted;
     }
     b->md->retain();
     *memory = b->md;
@@ -378,6 +384,7 @@ IOReturn IOAccelPhxNativeClient::doQueryInfo(IOExternalMethodArguments *a) {
     inf.abi_version = PHXN_ABI_VERSION;
     inf.kext_build = PHX_KEXT_BUILD;
     inf.reserved[2] = PHXN_ABI_MINOR;
+    inf.reserved[0] = owner->pciIdRev();   // b136: (device id << 16) | revision, so RADV picks the board's canned profile (0 = older kext)
     inf.flags = PHXN_INFO_S1B_POSITIVE | PHXN_INFO_NATIVE_BOOT | (owner->vcnSubmitReady() ? PHXN_INFO_VCN : 0u);
     inf.vmid = PHXN_VMID;
     inf.gb_addr_config = kGbAddrConfig;
@@ -386,8 +393,8 @@ IOReturn IOAccelPhxNativeClient::doQueryInfo(IOExternalMethodArguments *a) {
     inf.max_ibs = PHXN_MAX_IBS;
     inf.vram_vis_total = kVisTotal;
     inf.vram_vis_free = kVisTotal - visUsed;
-    inf.vram_hi_total = kHiTotal;
-    inf.vram_hi_free = kHiTotal - hiUsed;
+    inf.vram_hi_total = hiTotal();
+    inf.vram_hi_free = hiTotal() > hiUsed ? hiTotal() - hiUsed : 0;
     inf.gtt_cap = kGttCap;
     inf.gtt_used = gttUsed;
     inf.gtt_max_bo = kGttMaxBo;
@@ -425,7 +432,7 @@ IOReturn IOAccelPhxNativeClient::doReadRegs(IOExternalMethodArguments *a) {
 IOReturn IOAccelPhxNativeClient::boRefused(int cause, uint64_t size, uint64_t domains, uint64_t flags, IOReturn r) {
     OSIncrementAtomic(&gBoFails[cause]);
     uint32_t live = 0;
-    for (uint32_t i = 1; i < PHXN_MAX_BOS; i++) live += bos[i].md != nullptr;
+    for (uint32_t i = 1; i < PHXN_MAX_BOS; i++) live += bos[i].used();
     char name[32]; proc_selfname(name, sizeof name);
     snprintf(gBoLastFail, sizeof gBoLastFail, "pid %d %s: %llu KiB domains 0x%llx flags 0x%llx cause %d (client vis %llu/%llu MiB, hi %llu MiB, gtt %llu MiB, BOs %u)",
              proc_selfpid(), name, size >> 10, domains, flags, cause, visUsed >> 20, kVisTotal >> 20, hiUsed >> 20, gttUsed >> 20, live);
@@ -454,12 +461,19 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
     uint32_t domain, bits;
     uint64_t *pool;
     if (d & PHX_AMDGPU_GEM_DOMAIN_VRAM) {
-        if (visUsed + size <= kVisTotal) {
+        // b136: with debug.phxvram a GPU-only BO goes to the hi pool (card memory) FIRST; without it the visible budget is
+        // filled first as before (b135 on the box: hi 4 MB of 1.3 GB, every GPU-only BO fitted the 256 MiB visible budget).
+        const bool gpuOnly = (f & PHX_AMDGPU_GEM_CREATE_NO_CPU_ACCESS) && !(f & PHX_AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED);
+        if (gpuOnly && gVramBo && gVramPool && hiUsed + size <= hiTotal()) {
+            domain = 4;
+            bits = PHXN_PLACED_HI_POOL | PHXN_PLACED_ZEROED;
+            pool = &hiUsed;
+        } else if (visUsed + size <= kVisTotal) {
             domain = 4;
             bits = PHXN_PLACED_CPU_MAPPABLE | PHXN_PLACED_ZEROED;
             pool = &visUsed;
         } else if ((f & PHX_AMDGPU_GEM_CREATE_NO_CPU_ACCESS) && !(f & PHX_AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED) &&
-                   hiUsed + size <= kHiTotal) {
+                   hiUsed + size <= hiTotal()) {
             domain = 4;
             bits = PHXN_PLACED_HI_POOL | PHXN_PLACED_ZEROED;
             pool = &hiUsed;
@@ -484,11 +498,31 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
     }
 
     uint32_t h = 1;
-    while (h < PHXN_MAX_BOS && bos[h].md)
+    while (h < PHXN_MAX_BOS && bos[h].used())
         h++;
     if (h >= PHXN_MAX_BOS)
         return boRefused(3, size, d, f, kIOReturnNoResources);
 
+    if (pool == &hiUsed && gVramBo && gVramPool) {   // b135: card memory for a GPU-only BO
+        IORangeScalar voff = 0;
+        if (gVramPool->allocate(size, &voff, size >= kVramHuge ? kVramHuge : PAGE_SIZE)) {
+            const SInt64 now = OSAddAtomic64(static_cast<SInt64>(size), &gVramBoBytes) + static_cast<SInt64>(size);
+            if (now > gVramBoPeak) gVramBoPeak = now;
+            OSIncrementAtomic64(&gVramBoN);
+            OSIncrementAtomic64(&gBoN);
+            OSAddAtomic64(static_cast<SInt64>(size), &gBoBytesAll);
+            *pool += size;
+            OSAddAtomic64(static_cast<SInt64>(size), &gBoBytes[1]);
+            bos[h] = Bo{nullptr, size, domain, PHXN_PLACED_HI_POOL, nullptr, false};
+            bos[h].vram = true; bos[h].vramOff = voff;
+            a->scalarOutput[0] = h;
+            a->scalarOutput[1] = size;
+            a->scalarOutput[2] = domain;
+            a->scalarOutput[3] = PHXN_PLACED_HI_POOL;
+            return kIOReturnSuccess;
+        }
+        OSIncrementAtomic64(&gVramBoFallback);
+    }
     // Page alignment only: the GPU maps BOs page by page, and the client picks the VA (GEMVA) with its own alignment.
     // Handed to IOBufferMemoryDescriptor, RADV's 64 KiB..2 MiB alignment made every allocation PHYSICALLY CONTIGUOUS
     // (XNU allocates an alignment above the page size with kmem_alloc_contig): once memory was fragmented, every
@@ -598,7 +632,7 @@ void IOAccelPhxNativeClient::reap() {
                 owner->vmUnmap(vmid, maps[i].va, maps[i].size);
         }
     for (uint32_t h = 1; h < PHXN_MAX_BOS && deferred; h++)
-        if (bos[h].md && bos[h].freeSeq && bos[h].freeSeq <= r) {
+        if (bos[h].used() && bos[h].freeSeq && bos[h].freeSeq <= r) {
             deferred--;
             finishFree(h);
         }
@@ -645,6 +679,12 @@ bool IOAccelPhxNativeClient::settleOverlaps(uint64_t va, uint64_t size) {
 }
 
 void IOAccelPhxNativeClient::boRelease(Bo &b) {
+    if (b.vram) {   // b135
+        if (gVramPool) gVramPool->deallocate(b.vramOff, b.size);
+        OSAddAtomic64(-static_cast<SInt64>(b.size), &gVramBoBytes);
+        b = Bo{};
+        return;
+    }
     if (b.host)
         b.md->complete();
     b.md->release();
@@ -665,7 +705,7 @@ IOReturn IOAccelPhxNativeClient::doBoImportHost(IOExternalMethodArguments *a) {
     if (size > kHostMaxBo || hostUsed + size > kHostCap)
         return kIOReturnNoMemory;
     uint32_t h = 1;
-    while (h < PHXN_MAX_BOS && bos[h].md)
+    while (h < PHXN_MAX_BOS && bos[h].used())
         h++;
     if (h >= PHXN_MAX_BOS)
         return kIOReturnNoResources;
@@ -736,6 +776,7 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
         if (owner->gpuReady()) {
             const IOReturn r = !ensureVmid() ? kIOReturnNoResources
                              : b->scanSlot ? owner->vmMapVram(vmid, va, b->scanVram + v->offset_in_bo, v->map_size)
+                             : b->vram ? owner->vmMapVram(vmid, va, b->vramOff + v->offset_in_bo, v->map_size)
                              : owner->vmMap(vmid, va, b->md, v->offset_in_bo, v->map_size);
             if (r != kIOReturnSuccess) {
                 maps[freei].used = false;

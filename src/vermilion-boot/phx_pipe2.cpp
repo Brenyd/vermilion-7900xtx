@@ -16,6 +16,7 @@
 #include "phx_s2_plan_head1_1920_144.inc"
 #include "phx_s2_plan_1080p165.inc"          // b108 SCDC2: Linux's 11-01 capture (mode 1080p165)
 #include "phx_s2_plan_head1_1920_165.inc"
+#include "phx_s2_plan_2160p60.inc"          // b132: 3840x2160@60 (594 MHz, SCDC) for the LG 4K on the box, from a Linux capture (tools/capture/gens2_2160.py)
 
 // The BIF index pair is shared state: each index + data triple runs under gMmIdxLock (phx_globals.cpp) with interrupts
 // off, so no other user of the pair (ReadRegs/WriteReg of BAR5 dwords 0-6 take the same lock; nothing else in the kext
@@ -66,6 +67,13 @@ static const phxp2::Plan kP2Plan165 = {kPhxS2_165, sizeof kPhxS2_165 / sizeof kP
                                        sizeof kPhxS2_165Req / sizeof kPhxS2_165Req[0], kPhxS2_165Undo,
                                        sizeof kPhxS2_165Undo / sizeof kPhxS2_165Undo[0], kPhxS2_165NoRestore,
                                        sizeof kPhxS2_165NoRestore / sizeof kPhxS2_165NoRestore[0], kPhxS2_165Otg1Hz, kPhxS2_165DalMin};
+// b132: the 2160p60 plan (mode 2160). Its plane values are the full 3840x2160 surface, so it has no head-1 variant
+// (debug.phxpipe2_head1 is ignored for it), and its plane level (4) stays refused until head 1's 4K surface exists.
+static const phxp2::Plan kP2Plan2160 = {kPhxS2_2160, sizeof kPhxS2_2160 / sizeof kPhxS2_2160[0], kPhxS2_2160Req,
+                                        sizeof kPhxS2_2160Req / sizeof kPhxS2_2160Req[0], kPhxS2_2160Undo,
+                                        sizeof kPhxS2_2160Undo / sizeof kPhxS2_2160Undo[0], kPhxS2_2160NoRestore,
+                                        sizeof kPhxS2_2160NoRestore / sizeof kPhxS2_2160NoRestore[0], kPhxS2_2160Otg1Hz, kPhxS2_2160DalMin};
+static_assert(sizeof kPhxS2_2160 == sizeof kPhxS2_165, "the 2160p60 plan has the 1080p165 plan's steps");
 static constexpr unsigned kP2N60 = sizeof kPhxS2 / sizeof kPhxS2[0], kP2N144 = sizeof kPhxS2_144 / sizeof kPhxS2_144[0],
                           kP2N165 = sizeof kPhxS2_165 / sizeof kPhxS2_165[0];
 static constexpr unsigned kP2MaxSteps = kP2N60 > kP2N144 ? (kP2N60 > kP2N165 ? kP2N60 : kP2N165) : (kP2N144 > kP2N165 ? kP2N144 : kP2N165);
@@ -78,8 +86,8 @@ static int gP2Mode = 60;                        // b90: 60 = kP2Plan, 144 = kP2P
 // The plan for (mode, head 1 size) in the alt buffer the current plan does not use, under gP2Busy. Null = the head-1
 // values do not fit the mode's plan.
 static const phxp2::Plan *p2Build(int mode, int head1, const char **why) {
-    const phxp2::Plan *base = mode == 165 ? &kP2Plan165 : mode == 144 ? &kP2Plan144 : &kP2Plan;
-    if (!head1) return base;
+    const phxp2::Plan *base = mode == 2160 ? &kP2Plan2160 : mode == 165 ? &kP2Plan165 : mode == 144 ? &kP2Plan144 : &kP2Plan;
+    if (!head1 || mode == 2160) return base;
     const unsigned slot = gP2Plan == &gP2AltPlan[0] ? 1 : 0;
     const phx_s2_alt *a = mode == 165 ? kPhxS2_165Head1Alt : mode == 144 ? kPhxS2_144Head1Alt : kPhxS2Head1Alt;
     const unsigned na = mode == 165 ? sizeof kPhxS2_165Head1Alt / sizeof kPhxS2_165Head1Alt[0]
@@ -157,6 +165,7 @@ static int phxPipe2Sysctl SYSCTL_HANDLER_ARGS {
     if (proc_suser(req->p)) return EPERM;                    // writes the display engine: root only
     if (!p2Up()) return ENXIO;
     if (!OSCompareAndSwap(0, 1, &gP2Busy)) return EBUSY;
+    // b134: the 2160p60 plane level is open (b132 refused it: no 4K head-1 surface; PhxAccel 12-05 gives head 1 the 64-96 MiB window).
     const int r = phxp2::run(p2Env(), gP2, *gP2Plan, v);
     OSCompareAndSwap(1, 0, &gP2Busy);
     return r == phxp2::kDone ? 0 : r == phxp2::kRefused ? EINVAL : EIO;   // debug.phxpipe2_stat says why
@@ -190,7 +199,7 @@ static int phxPipe2ModeSysctl SYSCTL_HANDLER_ARGS {
     if (err || !req->newptr)
         return err;
     if (proc_suser(req->p)) return EPERM;
-    if (v != 60 && v != 144 && v != 165) return EINVAL;
+    if (v != 60 && v != 144 && v != 165 && v != 2160) return EINVAL;   // b132: 2160 = 3840x2160@60
     if (!OSCompareAndSwap(0, 1, &gP2Busy)) return EBUSY;
     int r = 0;
     const char *w = nullptr;

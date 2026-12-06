@@ -507,7 +507,7 @@ class PhxAMDFB : public IOFramebuffer {
         volatile uint32_t *r = (volatile uint32_t *)mm->getVirtualAddress();
         const uint32_t ctl = r[P.otgControl], ht = r[P.hTotal] + 1, vt = r[P.vTotal] + 1;
         const uint32_t c0 = r[P.frame] & 0xffffff; const uint64_t t0 = mach_absolute_time();
-        IOSleep(200);
+        IOSleep(600);   // 12-05: 200 ms gave +-1 frame in 33 at 165 Hz = +-3 %, outside the 2 % snap ("169 Hz"); 600 ms = +-1 %
         const uint32_t c1 = r[P.frame] & 0xffffff; const uint64_t t1 = mach_absolute_time();
         mm->release();
         uint64_t ns; absolutetime_to_nanoseconds(t1 - t0, &ns);

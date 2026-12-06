@@ -5,33 +5,123 @@
   </picture>
 </p>
 
-# Vermilion
+# Vermilion for the RX 7900 XTX
 
-**A GPU-accelerated macOS desktop on the AMD Radeon RX 7900 XT (Navi 31, RDNA 3).**
-Vermilion is a display and acceleration driver for macOS Tahoe 26.7.1: two kernel extensions, a Metal driver plugin
-running on Mesa RADV, and the boot-time bring-up that powers the GPU up before WindowServer opens the displays.
+**A GPU-accelerated macOS desktop on the AMD Radeon RX 7900 XTX (Navi 31, RDNA 3): two monitors, 3440x1440 at
+165 Hz and 3840x2160 at 60 Hz, with the card's own 24 GB of memory in use.**
+
+This is a fork of [Vermilion](https://github.com/leolivm/vermilion), a display and acceleration driver for macOS
+Tahoe written for one RX 7900 XT. The fork ports it to one RX 7900 XTX and one pair of monitors, and fixes the things
+that did not carry over: the ultrawide's native mode and refresh rate, a 4K HDMI monitor, the card's name, and
+where the driver keeps GPU memory. Everything else (the two kernel extensions, the Metal plugin on Mesa RADV, the boot
+daemon) is upstream's work and is described further down.
 
 > [!IMPORTANT]
-> Vermilion is specific to **one board**: an RX 7900 XT (PCI `1002:744c`, revision `0xcc`) on the reference machine,
-> with the firmware revisions listed in `tools/firmware/fw.lock`. Register plans, watermarks and display timings were measured
-> on that card and its two monitors. Other Navi 31 cards, other RDNA 3 GPUs and other macOS versions are untested and
-> will most likely not work as is.
+> Like upstream, this is specific to **one machine**. Register plans and display timings were captured from this
+> card and these two monitors. It has not been run on any other RX 7900 XTX, and the fork has not been re-tested on
+> the RX 7900 XT upstream was written for. Treat it as a worked example, not as a driver to install as is.
 
 > [!WARNING]
-> Vermilion is independent and unofficial. It is **not affiliated with, reviewed, endorsed or supported by** NullMoth
-> Systems, luuumi-dev (nullarc), AMD, Apple or any other project named in [CREDITS.md](CREDITS.md). Please do not ask
-> them for support with it.
+> Independent and unofficial. It is **not affiliated with, reviewed, endorsed or supported by** the upstream
+> Vermilion author, NullMoth Systems, luuumi-dev (nullarc), AMD, Apple or any other project named in
+> [CREDITS.md](CREDITS.md). Please do not ask them for support with it.
+
+## The machine
+
+| | |
+|---|---|
+| **GPU** | AMD Radeon RX 7900 XTX, AMD reference board: PCI `1002:744c`, revision `0xc8`, subsystem `1002:0e3b`, 24 GB |
+| **CPU / board** | AMD Ryzen 9 7950X on an ASUS ROG STRIX X670E-A |
+| **Memory** | 64 GB DDR5-4800 |
+| **Monitor 1** | Dell Alienware AW3423DWF on DisplayPort: 3440x1440 at 165 Hz |
+| **Monitor 2** | LG HDR 4K on HDMI: 3840x2160 at 60 Hz |
+| **macOS** | Tahoe 26.7.3 (25G342), SMBIOS `MacPro7,1` |
+| **Boot loader** | OpenCore 1.0.8 |
 
 ## Status
 
 | | |
 |---|---|
-| **Works** | Metal acceleration (WindowServer composites on the GPU; apps get the Metal device) · 144 Hz and 165 Hz refresh · two monitors at once (DisplayPort + HDMI) · hot-plug · display rotation |
-| **Not yet** | Sleep / wake · HDMI / DisplayPort audio from the GPU · a third or fourth monitor (see [Roadmap](#roadmap)) |
+| **Works** | Metal acceleration · both monitors from boot, 3440x1440@165 and 3840x2160@60 at the same time · GPU buffers in the card's own memory (23 GB Metal working set) · the card reports as "AMD Radeon RX 7900 XTX" |
+| **Limits** | The GPU clocks stay low under load (see [Performance](#performance)) · the 4K monitor has no double buffering, so it can tear · 165 Hz runs at 8 bits per colour · going from 165 Hz to a lower rate needs a reboot · buffers placed in card memory are not cleared first |
+| **Not yet** | Sleep / wake · HDMI / DisplayPort audio from the GPU · a third or fourth monitor |
 
-Verified on the reference machine (November 2026) with the kexts under their Vermilion names: `VermilionBoot.kext`
-injected by OpenCore and `VermilionAccel.kext` loaded from the Auxiliary Kernel Collection give the accelerated
-desktop on two monitors at 144 Hz and 165 Hz. The kexts on that machine were built from this tree.
+Verified on the machine above in December 2026 with boot kext build 136.
+
+## What this fork changes
+
+Boot kext builds 128 to 136; the full notes for each are in
+[`src/vermilion-boot/CHANGELOG.md`](src/vermilion-boot/CHANGELOG.md), and the longer write-up is in
+[docs/XTX.md](docs/XTX.md).
+
+### 3440x1440 at 165 Hz on DisplayPort
+
+Upstream drove a 1080p panel on this output. The firmware lights the ultrawide at 60 Hz on a link too slow for 165.
+
+- **Native ultrawide modes (b128, b129).** Scan-out slots large enough for a 3440x1440 surface, and register plans
+  for 60 Hz (the firmware's own values, read on the machine) and 100 Hz (from a Linux capture).
+- **165 Hz (b130, b131).** 165 Hz needs a 1019 MHz pixel clock, which only fits a DisplayPort link at HBR3 on four
+  lanes. The driver now retrains the link itself: it takes the transmitter down, brings it up at the new rate, runs
+  link training over AUX, and rewrites the encoder's source select around the training the way Linux does. Without
+  that last step the link trained and the screen stayed dark.
+- **Refresh label (accelerator kext).** System Settings showed "169 Hz" because the rate was measured too early;
+  the measurement now waits for the stream to settle.
+
+### 3840x2160 at 60 Hz on HDMI
+
+- **4K60 plan (b132).** A 594 MHz HDMI 2.0 plan for the second pipe, generated from a Linux capture, with SCDC
+  scrambling.
+- **Working together with the 165 Hz relink (b133, b134).** The HDMI PHY's firmware image has to be loaded after the
+  DisplayPort relink; the driver's bookkeeping refused that order until it counted the relink's own firmware
+  commands separately.
+- **Keeping the LG lit.** This monitor clears its scrambling setting shortly after the stream starts and then
+  reports no signal. A watcher in the boot daemon (`m7_boot.sh keep`) notices and sets it again.
+- **A 4K desktop on the second head.** The second framebuffer's surface grew to 32 MiB, and the boot daemon brings
+  the monitor up before its single WindowServer restart so macOS adopts it as a display.
+
+### The card's own memory
+
+Upstream backed every GPU buffer with system RAM and reported a fixed 6 GB budget, which is what macOS showed for
+this 24 GB card. With `debug.phxvram=1` (b135, b136) buffers the CPU never needs to map are placed in the card's
+memory instead, from a 23,040 MiB pool, and Metal reports that as the working set. Buffers the CPU maps still live
+in system RAM, and if the pool is ever full the driver falls back to the old path. The address layout was checked
+against Linux amdgpu on the same card ([docs/xtx/linux-memory-layout.md](docs/xtx/linux-memory-layout.md)).
+
+### The right name and hardware description
+
+RADV on macOS takes its description of the card from a built-in table that only knew the XT. Mesa patch 0018 adds
+an XTX entry (96 compute units, 384-bit memory bus, 24 GB) and picks it when the kernel side reports device `744c`
+revision `c8`. Metal, System Information and Geekbench now show "AMD Radeon RX 7900 XTX".
+
+## Performance
+
+Geekbench 6.7.1, Metal, same boot, same build (136). The only difference is `debug.phxvram`.
+
+| | Buffers in system RAM | Buffers in card memory | |
+|---|---:|---:|---:|
+| **Metal score** | **46,245** | **162,350** | **3.5x** |
+| Background Blur | 18,529 | 39,827 | 2.1x |
+| Face Detection | 12,567 | 55,131 | 4.4x |
+| Horizon Detection | 31,921 | 213,657 | 6.7x |
+| Edge Detection | 33,565 | 291,377 | 8.7x |
+| Gaussian Blur | 24,986 | 269,509 | 10.8x |
+| Feature Matching | 13,471 | 30,936 | 2.3x |
+| Stereo Matching | 544,233 | 633,742 | 1.2x |
+| Particle Physics | 457,737 | 668,217 | 1.5x |
+
+During the second run the driver placed 2,486 buffers in card memory (peak 659 MiB) with no fallbacks and no
+mapping failures.
+
+**What is still on the table.** Under load on macOS the graphics clock sits at about 1200 MHz and the memory clock
+at 456 MHz, drawing at most 147 W. On Linux the same card reaches about 2770 MHz and 1249 MHz at 250 to 347 W, and
+scores about 214,000 in Geekbench 7.1 Vulkan (a different Geekbench version and API, so not directly comparable:
+[docs/xtx/linux-benchmarks.md](docs/xtx/linux-benchmarks.md)). Why the clocks do not ramp on macOS is not yet
+known.
+
+## Trying the pieces
+
+Build and install as upstream describes ([docs/BUILD.md](docs/BUILD.md), [docs/INSTALL.md](docs/INSTALL.md)), then
+see [docs/XTX.md](docs/XTX.md) for the flag files and the helper scripts in [`tools/xtx`](tools/xtx).
 
 ## What is in here
 
@@ -48,8 +138,10 @@ desktop on two monitors at 144 Hz and 165 Hz. The kexts on that machine were bui
 | **Metal check** — `metaltest` | The small program the boot daemon runs to confirm that apps get a working Metal device (it also runs a compute kernel on the GPU) | [`tools/metaltest`](tools/metaltest) |
 | **Firmware fetcher** | Downloads the AMD microcode from linux-firmware at a pinned commit, checks every file, and generates the one header the boot kext is built with | [`tools/firmware`](tools/firmware) |
 | Build scripts | One script per component, no machine-specific paths | [`scripts/build`](scripts/build) |
-| Tests | Hardware-free tests of the boot daemon and the scripts it runs | [`tests/mock`](tests/mock) |
-| Documentation | [INSTALL](docs/INSTALL.md), [BUILD](docs/BUILD.md), [FIRMWARE](docs/FIRMWARE.md), [EDID](docs/EDID.md), [NAMING](docs/NAMING.md) (why classes, sysctls and tools keep their `phx` names) | [`docs/`](docs) |
+| Tests | Hardware-free tests of the boot daemon and the scripts it runs, and a host test of the 165 Hz plan | [`tests/mock`](tests/mock), [`tests/host`](tests/host) |
+| XTX helpers | Scripts used during the port: refresh rate, 4K HDMI bring-up, card-memory switch, load and clock logging | [`tools/xtx`](tools/xtx) |
+| Capture tools | Turn Linux register captures into the display plans | [`tools/capture`](tools/capture) |
+| Documentation | [INSTALL](docs/INSTALL.md), [BUILD](docs/BUILD.md), [FIRMWARE](docs/FIRMWARE.md), [EDID](docs/EDID.md), [XTX](docs/XTX.md) (this port), [NAMING](docs/NAMING.md) (why classes, sysctls and tools keep their `phx` names) | [`docs/`](docs) |
 
 ## Building
 
@@ -87,6 +179,9 @@ Acidanthera's tools: see [CREDITS.md](CREDITS.md) for what came from each.
 
 ## Roadmap
 
+- **GPU clocks that ramp under load**, the largest remaining performance gap.
+- **Clearing card-memory buffers** on the GPU before they are handed out.
+- **Double buffering on the 4K head.**
 - **Sleep and wake.** Today the machine has to be kept awake ([INSTALL.md](docs/INSTALL.md#10-known-limits)).
 - **HDMI and DisplayPort audio** from the GPU.
 - **A third and fourth monitor** as macOS displays.

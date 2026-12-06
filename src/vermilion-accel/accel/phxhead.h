@@ -24,7 +24,10 @@ constexpr unsigned kMaxHeads = 2;
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kFlipBLo = 16 * kMiB, kSlotsLo = 24 * kMiB, kSlotsHi = 48 * kMiB;
 constexpr uint64_t kPspLo = 48 * kMiB, kPspHi = 49 * kMiB, kTmrOff = 96 * kMiB;
-constexpr uint64_t kHead1SurfOff = 64 * kMiB, kHead1SurfCap = 8 * kMiB;
+// 4K (12-05): the cap is the whole 64-96 MiB window (3840x2160x4 = 31.7 MiB). A surface over 8 MiB reaches into the
+// 72-96 MiB kept for head 1's back buffer / present slots, so such a head 1 runs on the copy path only (phxfb.cpp
+// flipInit: B would start at or past 96 MiB, outside flipBRange(1), and is refused).
+constexpr uint64_t kHead1SurfOff = 64 * kMiB, kHead1SurfCap = 32 * kMiB;
 constexpr uint64_t kHead1SlotsOff = 72 * kMiB, kHead1SlotBytes = 8 * kMiB;   // S4b, reserved
 constexpr uint32_t kPitchAlign = 256;   // bytes; DCN HUBP pitch is in pixels, 256 B keeps any later binding legal
 constexpr uint64_t kRegionAlign = 64 * 1024;
@@ -32,7 +35,7 @@ constexpr uint64_t kRegionAlign = 64 * 1024;
 enum : int {
     kOk = 0,
     kErrSize = -1,        // width/height out of range
-    kErrTooBig = -2,      // the surface does not fit its 8 MiB region
+    kErrTooBig = -2,      // the surface does not fit its region (kHead1SurfCap)
     kErrBar = -3,         // the region is past the end of the BAR
     kErrOverlapA = -4,    // the region overlaps head 0's console surface
     kErrOverlapFixed = -5 // the region overlaps a fixed user (slots, PSP ring, TMR)

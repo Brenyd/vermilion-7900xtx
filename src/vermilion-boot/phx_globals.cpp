@@ -86,6 +86,20 @@ static constexpr uint64_t kHiTotal = 6144ull << 20;
 static constexpr uint64_t kGttCap = 2048ull << 20;
 static constexpr uint64_t kGttMaxBo = 256ull << 20;
 static constexpr uint64_t kHostCap = 4096ull << 20, kHostMaxBo = 1024ull << 20;   // host imports, per client
+// b135 debug.phxvram: GPU-only BOs (the hi pool: VRAM domain, NO_CPU_ACCESS) placed in the card's own memory instead of
+// system RAM. Linux amdgpu on this card (handoff gpu-baseline/memory-layout-answers.md): a VRAM page's PTE is
+// VALID|EXEC|READ|WRITE with the VRAM offset as address and no SYSTEM bit (FB_OFFSET 0) = what vmMapVram already writes
+// for the scanout slots. The pool is VRAM offsets [1 GiB, FB size - 512 MiB): the first 256 MiB hold the console, the
+// display surfaces, the PSP ring / TMR, firmware buffers and the page tables (PhxNativeABI.h, phxhead.h); the top holds
+// the GOP's DMCUB areas (ring at 0x5fec00000) and, under Linux, the TMR. BAR0 is 256 MiB, so the CPU cannot reach the
+// pool: such a BO is never zeroed (its PLACED bits carry no ZEROED, as the hi pool in the first ABI) and has no CPU map.
+// Off (0, default): every BO is system memory, as before. A failed pool allocation falls back to system memory.
+static int gVramBo;
+static IORangeAllocator *gVramPool;
+static uint64_t gVramPoolBytes;
+static volatile SInt64 gVramBoBytes, gVramBoPeak, gVramBoN, gVramBoFallback, gVramBoCpuRefused;
+static constexpr uint64_t kVramPoolLo = 1024ull << 20, kVramPoolTopKeep = 512ull << 20, kVramHuge = 2ull << 20;
+static inline uint64_t hiTotal() { return gVramBo && gVramPool ? gVramPoolBytes : kHiTotal; }
 static constexpr uint64_t kVaMask = (1ull << 48) - 1;
 static constexpr IOByteCount kFbAperMapMax = 512ull << 20;   // navi31: BAR0 window mapped into the kernel
 static constexpr int kMaxMaps = 4096;

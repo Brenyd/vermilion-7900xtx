@@ -62,6 +62,8 @@ public:
     void mmIdxWrite(uint64_t vramOff, uint32_t v);
     bool p2Ready() const { return mmio != nullptr; }
     uint64_t p2VramBytes() const { return fbSize; }
+    uint32_t pciIdRev() const { return pciIdRevV; }   // b136
+    uint32_t pciIdRevV{0};
 
 private:
     uint32_t rreg(uint32_t reg) const;
@@ -386,6 +388,9 @@ private:
         uint32_t scanSlot{0};     // scanout: slot k + 1 this BO is rebound onto (its GPU maps point at that VRAM), 0 = none
         uint64_t scanVram{0};
         uint64_t freeSeq{0};      // freed by the client, released once the GPU retires this seqno (b52); 0 = live
+        bool vram{false};         // b135: the bytes are card memory at vramOff (gVramPool); md and kva are NULL
+        uint64_t vramOff{0};
+        bool used() const { return md || vram; }
     };
     struct Map {
         bool used;

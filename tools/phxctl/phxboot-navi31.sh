@@ -220,12 +220,15 @@ UPOUT=$(bash "$G/phxctl/navi31_up.sh" 2>&1); echo "$UPOUT" | tail -4
 # light (pipe 1 stream) before the AGDC arm, bind (head 1 + plane + flip) after it, so the ONE WindowServer restart
 # below already sees both displays. Any M7 failure is logged and undone; the boot goes on with one monitor.
 M7LIT=0; M7PHASE=0; M7BOUND=0
-m7_light(){ [ -e "$G/phxboot-m7" ] || return 0
+# 12-05: $G/phxboot-m7-trial = M7 for this ONE boot: the flag is removed before anything runs, so a boot that goes wrong
+# is not repeated by the next one.
+m7_light(){ if [ -e "$G/phxboot-m7-trial" ]; then rm -f "$G/phxboot-m7-trial"; sync; echo "m7: one-time trial boot (phxboot-m7-trial removed)"
+  elif [ ! -e "$G/phxboot-m7" ]; then return 0; fi
   [ -e "$G/m7_boot.sh" ] || { echo "m7: $G/m7_boot.sh missing"; return 0; }
   sh "$G/m7_boot.sh" light; r=$?
   [ $r = 0 ] && { M7LIT=1; M7PHASE=1; }; [ $r = 3 ] && M7LIT=1; return 0; }
 m7_bind(){ [ "$M7LIT" = 1 ] || return 0
-  if sh "$G/m7_boot.sh" bind; then M7BOUND=1; else echo "m7: bind failed: one monitor this boot"; fi; return 0; }
+  if sh "$G/m7_boot.sh" bind; then M7BOUND=1; sh "$G/m7_boot.sh" keep & echo "m7: 4K sink keeper started (pid $!)"; else echo "m7: bind failed: one monitor this boot"; fi; return 0; }
 # 11-01: two head-1 features validated live on 10-31/11-01, each
 # behind its own flag, both called after `done` and the late SMU calls, before b15_boot starts. Only on a desktop boot
 # whose head 1 came up (m7_bind exit 0): that is the state both live passes ran in. A refused write is logged, never fatal.
@@ -369,6 +372,27 @@ aoc_modes(){ { [ -e "$G/phxboot-m7-aocmodes" ] || [ -e "$G/phxboot-m7-aoc144" ];
   if sysctl -w debug.phxpipe0_modes=1 >/dev/null 2>&1; then echo "aoc: head-0 mode list armed (debug.phxpipe0_modes=1)"
   else echo "aoc: no debug.phxpipe0_modes (kext < b101): head 0 keeps one mode"; fi; }
 [ "${PHXBOOT_NO_AOC:-0}" = 1 ] || aoc_modes
+# 3440x1440 panel boot rate (kext b129+): ~/gpu/phxboot-uw-rate holds 100 or 165 (b131+). The panel is re-timed before PhxAccel's head 0
+# starts at the claim below, so head 0 measures that rate and offers it as its one mode. Never fatal (uwrate.sh).
+uw_rate(){ [ -e "$G/phxboot-uw-rate" ] || return 0
+  [ -e "$G/uwrate.sh" ] || { echo "uw: $G/uwrate.sh missing"; return 0; }
+  echo "$UPOUT" | grep -q "navi31 up:" || { echo "uw: the GPU did not come up: the panel stays at 60"; return 0; }
+  echo "uw: $(PHXBOOT_G=$G sh "$G/uwrate.sh" "$(tr -d ' \t\r\n' < "$G/phxboot-uw-rate")" 2>&1 | tail -1 | cut -c1-240)"; return 0; }
+# Card memory for GPU-only buffers (12-05, kext b135+): $G/phxboot-vram -> debug.phxvram=1 before any Metal client creates
+# buffers (metaltest, the restarted WindowServer). Safety: $G/phxboot-vram.pending is written here and removed at SUCCESS;
+# if it is still there at the next boot, that boot never reached the desktop with card memory on, so it stays off once
+# (the marker is removed, the boot after tries again). Never fatal.
+VRAMON=0
+vram_boot(){ [ -e "$G/phxboot-vram" ] || return 0
+  if [ -e "$G/phxboot-vram.pending" ]; then rm -f "$G/phxboot-vram.pending"; sync
+    echo "vram: the last boot with card memory on did not reach SUCCESS: off for this boot (system memory)"; return 0; fi
+  i=0; while [ $i -lt 10 ]; do sysctl -n debug.phxvram >/dev/null 2>&1 && break; nap 1; i=$((i + 1)); done
+  sysctl -n debug.phxvram >/dev/null 2>&1 || { echo "vram: no debug.phxvram (kext older than b135): system memory"; return 0; }
+  touch "$G/phxboot-vram.pending"; sync
+  if sysctl -w debug.phxvram=1 >/dev/null 2>&1; then VRAMON=1; echo "vram: card memory on: $(sysctl -n debug.phxvram_stat | cut -c1-80)"
+  else rm -f "$G/phxboot-vram.pending"; echo "vram: debug.phxvram=1 refused: system memory"; fi; return 0; }
+[ "${PHXBOOT_NO_VRAM:-0}" = 1 ] || vram_boot
+[ "${PHXBOOT_NO_UW:-0}" = 1 ] || uw_rate
 WS0=$(wspid)                 # the first WindowServer (up since boot; it read com.apple.windowserver before this daemon ran)
 "$MB" claim 2>&1
 sysctl -w debug.phxbos_flush=0 >/dev/null 2>&1
@@ -471,6 +495,7 @@ if [ $DESK = 1 ]; then
     [ $died -gt $n ] && n=$died
     [ $n -ge 3 ] && { gpu_dump "WindowServer crashed/hung $n times"; m2_fail "WindowServer crashed/hung $n times after the clean restart"; }; done
   pgrep -qx WindowServer || m2_fail "no WindowServer after the restart"
+  [ "$VRAMON" = 1 ] && { rm -f "$G/phxboot-vram.pending"; echo "vram: $(sysctl -n debug.phxvram_stat 2>/dev/null | cut -c1-160)"; }
   echo "SUCCESS at $(date '+%T'): WindowServer pid $(pgrep -x WindowServer), frames=$(sysctl -n debug.nvaccel_iop_ok 2>/dev/null) -- accelerated desktop survived"
   # the session's shutdown TERM: login-window guard ON for the next boot's first loginwindow, then die of the TERM as before
   trap 'b21_on "shutdown (TERM)"; trap - TERM; kill -TERM $$' TERM; rm -f "$MARK"

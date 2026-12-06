@@ -35,10 +35,14 @@
 // Part of the PhxBringup.cpp translation unit (included there after phx_gamma.cpp); not compiled on its own.
 
 #include "PhxPipe0.h"
+#include "PhxDpLink.h"             // b130: the DP1 link retrain (p0Relink)
+#include "phx_p0_plan_uw165.inc"   // b130: 3440x1440@165 (DisplayID timing, HBR3 x4, 8 bpc), from a Linux capture on the box
 #include "phx_p0_plan_1080p60.inc"
 #include "phx_p0_plan_1080p144.inc"
 #include "phx_p0_plan_1080p144a60.inc"
-#include "phx_p0_plan_1080p144a165.inc"   // SCDC2: the AOC at 144 next to the Acer at 1080p165 (from Linux)
+#include "phx_p0_plan_1080p144a165.inc"
+#include "phx_p0_plan_uw60.inc"    // b129: 3440x1440@60 as the GOP lights it on the box (AW3423DWF), read on the box
+#include "phx_p0_plan_uw100.inc"   // b129: 3440x1440@100 (CTA DTD 538.37 MHz), from a Linux capture on the box   // SCDC2: the AOC at 144 next to the Acer at 1080p165 (from Linux)
 
 static phxp0::State gP0;
 static int gP0Enable;          // debug.phxpipe0_enable
@@ -53,6 +57,21 @@ static const phxp0::Plan kP0Plan144a60 = {kPhxP0_1080p144a60, sizeof kPhxP0_1080
 static const phxp0::Plan kP0Plan144a165 = {kPhxP0_1080p144a165, sizeof kPhxP0_1080p144a165 / sizeof kPhxP0_1080p144a165[0], kPhxP0_1080p144a165Info};
 static const phxp0::Plan *const kP0Plans[] = {&kP0Plan60, &kP0Plan144, &kP0Plan144a60, &kP0Plan144a165};
 static constexpr unsigned kP0NPlans = sizeof kP0Plans / sizeof kP0Plans[0];
+// b129: the 3440x1440 panel's plans are their own set (two sets never mix: identify() and pick() go by totals and rate).
+// The set follows OTG0's H_TOTAL as it runs: 0xe0f (3440x1440@60) or 0xded (@100) = the ultrawide set, else the AOC's.
+static const phxp0::Plan kP0PlanUw60 = {kPhxP0_uw60, sizeof kPhxP0_uw60 / sizeof kPhxP0_uw60[0], kPhxP0_uw60Info};
+static const phxp0::Plan kP0PlanUw100 = {kPhxP0_uw100, sizeof kPhxP0_uw100 / sizeof kPhxP0_uw100[0], kPhxP0_uw100Info};
+// b130: uw165 names its link rate (HBR3): a set from the GOP's HBR2 link retrains inside the shell (p0Relink).
+static const phxp0::Plan kP0PlanUw165 = {kPhxP0_uw165, sizeof kPhxP0_uw165 / sizeof kPhxP0_uw165[0], kPhxP0_uw165Info, 0x1e};
+static const phxp0::Plan *const kP0PlansUw[] = {&kP0PlanUw60, &kP0PlanUw100, &kP0PlanUw165};
+static constexpr unsigned kP0NPlansUw = sizeof kP0PlansUw / sizeof kP0PlansUw[0];
+static bool p0IsUw() {
+    if (!gPhx) return false;
+    const uint32_t h = p2IoRd(gPhx, phxp0::kOtg0HTotal) & 0x7fff;
+    return h == 0xe0f || h == 0xded;
+}
+static const phxp0::Plan *const *p0Plans() { return p0IsUw() ? kP0PlansUw : kP0Plans; }
+static unsigned p0NPlans() { return p0IsUw() ? kP0NPlansUw : kP0NPlans; }
 
 static uint64_t p0NowUs(void *) {
     uint64_t t, ns;
@@ -67,6 +86,138 @@ static uint32_t p0Smu(void *c, uint32_t msg, uint32_t arg) {
     return static_cast<PhxBringup *>(c)->smuMessage(msg, arg, &resp, &after) == kIOReturnSuccess ? resp : 0;
 }
 
+// ---- b130: the DP1 link retrain for a plan with its own link rate (PhxPipe0.h Env.relink / relinkReady) -----------------
+// PhxDpLink.h's training (written for DP A / DP E, replayed against Linux traces) on DP B = phxdpl::kConnB: DPCD SET_POWER
+// D3, TRANSMITTER_CONTROL DISABLE, DP_UDI_LANES + scrambler, TRANSMITTER_CONTROL ENABLE at the new symbol clock, 8b/10b
+// clock recovery and equalisation over AUX2, pattern off, DP_LINK_TRAINING_COMPLETE: the order and the command bytes of
+// Linux 7.3 on this box when it moved the AW3423DWF from HBR2 to HBR3 (trace T1 128.25 .. 197.56). Up to three training
+// attempts (Linux: four), link off between. MMIO writes only to phxdpl::writeAllowed(kConnB) registers, firmware commands
+// only phxdpl::txAllowed(kConnB) shapes through phxdmub::submitWith, DPCD writes only 0x100-0x108 / 0x600. The caller
+// (the shell, under gP2Busy) has the stream off; AUX runs under p2I2cLock, taken here.
+static int dplAuxRd(void *, unsigned eng, uint32_t a, uint8_t *b, unsigned n);          // phx_dplink.cpp
+static int dplAuxWr(void *, unsigned eng, uint32_t a, const uint8_t *b, unsigned n);
+static struct { phxdpl::Report rep; uint32_t strayWr, attempts; int rc, ringRc; const char *ringWhy; uint8_t caps[16]; uint32_t beAfterTx, feAfterTx, beEnd, feEnd; } gP0Rl;
+static char gP0RlWhy[96];
+static uint32_t p0RlRd(void *, uint32_t r) { return p2IoRd(gPhx, r); }
+static void p0RlWr(void *, uint32_t r, uint32_t v) {
+    if (!phxdpl::writeAllowed(phxdpl::kConnB, r)) { gP0Rl.strayWr++; return; }
+    p2IoWr(gPhx, r, v);
+}
+static bool p0RlTxCheck(const uint32_t *c, const void *, const char **why) { return phxdpl::txAllowed(c, phxdpl::kConnB, why); }
+static int p0RlDmub(void *, const uint32_t cmd[16]) {
+    const phxp2::Env e = p2Env();
+    const char *w = nullptr;
+    const uint32_t s0 = gP2.dmub.sent;
+    const int rc = phxdmub::submitWith(e.io, gP2.dmub, e.vramBytes, cmd, p0RlTxCheck, nullptr, &w);
+    gP2.p0Sent += gP2.dmub.sent - s0;
+    gP0Rl.ringRc = rc;
+    if (rc != phxdmub::kOk) { gP0Rl.ringWhy = w ? w : phxdmub::rcName(rc); return -1; }
+    return 0;
+}
+static int p0RlAuxRd(void *, uint32_t a, uint8_t *b, unsigned n) { return dplAuxRd(nullptr, phxdpl::kConnB.aux, a, b, n); }
+static int p0RlAuxWr(void *, uint32_t a, const uint8_t *b, unsigned n) { return dplAuxWr(nullptr, phxdpl::kConnB.aux, a, b, n); }
+static void p0RlDelay(void *, uint32_t us) { p2IoDelay(gPhx, us); }
+static bool p0RlLock() {
+    for (int i = 0; i < 100; i++) { if (p2I2cLock(gPhx, 1)) return true; IOSleep(10); }
+    return false;
+}
+// The sink's receiver caps: DPCD 0x000 (16), replaced by the extended field 0x2200 when the sink has one (the AW3423DWF
+// reports HBR2 at 0x001 and HBR3 at 0x2201). AUX reads only; the caller holds the AUX lock.
+static bool p0RlCaps(phxdpl::Sink *s) {
+    uint8_t c[16], x[16];
+    if (dplAuxRd(nullptr, phxdpl::kConnB.aux, 0x000, c, 16)) return false;
+    if ((c[0x0e] & 0x80) && !dplAuxRd(nullptr, phxdpl::kConnB.aux, 0x2200, x, 16) && x[0] >= 0x10 && x[1]) {
+        if (x[0] > 0x14) x[0] = 0x14;   // DPCD 2.x revisions: the 1.4 rules are what this training implements
+        for (int i = 0; i < 16; i++) c[i] = x[i];
+    }
+    for (int i = 0; i < 16; i++) gP0Rl.caps[i] = c[i];
+    return phxdpl::parseCaps(c, s);
+}
+// Reads only (registers, the firmware ring's geometry, the caps over AUX): null = a retrain to `rate` can start.
+static const char *p0RelinkReady(void *, uint32_t rate) {
+    using namespace phxdmub;
+    if (rate != phxdpl::kHbr2 && rate != phxdpl::kHbr3) return "link rate not HBR2 / HBR3";
+    if (gP2.dmub.dead) return "debug.phxdmub_dead = 1 (a firmware command timed out earlier in this boot)";
+    if (gDmubRs.done) return "debug.phxdmub_restart ran in this boot";
+    if (gP2.switching) return "a pipe-1 mode switch is in progress";
+    const phxp2::Env e = p2Env();
+    const uint32_t cntl = p2IoRd(gPhx, kCntl);
+    if ((cntl & (kCntlEnable | kCntlPwait)) != (kCntlEnable | kCntlPwait)) return "DMCUB not enabled and idle (CNTL bit 16 / bit 20)";
+    if (p2IoRd(gPhx, kCntl2) & kSoftReset) return "DMCUB held in soft reset (CNTL2 bit 0)";
+    if (!(p2IoRd(gPhx, kScratch0) & 2u)) return "DMCUB SCRATCH0 bit 1 (mailbox ready) not set";
+    const uint32_t fw = p2IoRd(gPhx, kScratch1);
+    if (fw != kFwVersion) { snprintf(gP0RlWhy, sizeof gP0RlWhy, "DMCUB firmware 0x%08x is not the GOP build 0x%08x this driver's commands were tested on", fw, kFwVersion); return gP0RlWhy; }
+    if (p2IoRd(gPhx, kGpintIn1)) return "DMCUB GPINT_DATAIN1 not 0 (a GPINT in flight)";
+    Ring ring;
+    const char *w = nullptr;
+    if (!ringGeometry(e.io, e.vramBytes, &ring, &w)) return w ? w : "DMCUB ring geometry";
+    if (ring.wptr != ring.rptr || ring.wptr >= ring.size || ring.wptr % kCmdBytes) return "DMCUB ring not idle (INBOX1 WPTR != RPTR)";
+    if (!(p2IoRd(gPhx, phxddc::kHpd0IntStatus + phxddc::kHpdStride * phxdpl::kConnB.hpd) & 2u)) return "HPD sense low on DP B";
+    if (!p0RlLock()) return "the AUX / EDID lock is held";
+    phxdpl::Sink s{};
+    const bool ok = p0RlCaps(&s);
+    p2I2cLock(gPhx, 0);
+    if (!ok) return "DPCD receiver caps not readable over AUX2 (or not a DP sink's)";
+    if (s.maxLanes < 4 || s.maxRate < rate) { snprintf(gP0RlWhy, sizeof gP0RlWhy, "the sink's caps (max rate 0x%02x, %u lanes) do not take rate 0x%02x x4", s.maxRate, s.maxLanes, rate); return gP0RlWhy; }
+    return nullptr;
+}
+static int p0Relink(void *, uint32_t rate, char *why, unsigned n) {
+    using namespace phxdpl;
+    bzero(&gP0Rl, sizeof gP0Rl);
+    gP0Rl.rc = -1;
+    if (rate != kHbr2 && rate != kHbr3) { snprintf(why, n, "retrain: rate 0x%x", rate); return -1; }
+    if (!p0RlLock()) { snprintf(why, n, "retrain to 0x%x: the AUX / EDID lock is held (nothing written)", rate); return -1; }
+    Sink s{};
+    if (!p0RlCaps(&s) || s.maxLanes < 4 || s.maxRate < rate) {
+        p2I2cLock(gPhx, 0);
+        snprintf(why, n, "retrain to 0x%x: the sink's caps do not allow it (nothing written)", rate);
+        return -1;
+    }
+    const Io io{nullptr, p0RlRd, p0RlWr, p0RlDmub, p0RlAuxRd, p0RlAuxWr, p0RlDelay};
+    Opts o;
+    o.panelModeRead = true;   // Linux reads DPCD 0x10A after SET_POWER D0 on the modeset path (T1 144.94)
+    Ctx x{io, kConnB, o, &gP0Rl.rep};
+    const Link l{static_cast<uint8_t>(rate), 4};
+    // b131: DIG1_DIG_BE_CNTL as Linux writes it around the transmitter commands (T1): the FE source select off after
+    // DISABLE (128.672: 0x20000000), on before ENABLE (142.740: 0x20000200), and off / on once more after the training
+    // (203.993 / .996; Linux link_set_dpms_on: "reconfigure the DIG as a workaround for the incorrect value being applied
+    // from transmitter control"). b130 left all three out and the first box run trained HBR3 and HBR2 fine but ended
+    // with DIG_SYMCLK_FE_ON 0 (DIG1_DIG_FE_CNTL 0x0): no symbol clock at the DIG front end, so the stream never started
+    // on either link (dark). The values read after ENABLE and after the rewrite go to the stat (be=).
+    const Regs g = regs(kConnB.dig);
+    int rc = linkOff(x);
+    if (rc == kErrAux) rc = kOk;   // SET_POWER D3 not acknowledged: the transmitter is off all the same
+    W(x, g.beCntl, beCntl(kConnB, false));
+    for (unsigned a = 0; a < 3 && rc == kOk; a++) {
+        gP0Rl.attempts = a + 1;
+        D(x, 10000u * (a + 1));
+        W(x, g.beCntl, beCntl(kConnB, true));
+        linkSetup(x, l);
+        int t = phyOn(x, l);
+        if (t == kOk) t = trainOnce(x, s, l);
+        if (t == kOk) {
+            gP0Rl.beAfterTx = p0RlRd(nullptr, g.beCntl); gP0Rl.feAfterTx = p0RlRd(nullptr, g.feCntl);
+            W(x, g.beCntl, beCntl(kConnB, false));
+            W(x, g.beCntl, beCntl(kConnB, true));
+            for (int i = 0; i < 50 && !(p0RlRd(nullptr, g.feCntl) & 0x01000000u); i++) D(x, 1000);   // DIG_SYMCLK_FE_ON
+            gP0Rl.beEnd = p0RlRd(nullptr, g.beCntl); gP0Rl.feEnd = p0RlRd(nullptr, g.feCntl);
+            if (!(gP0Rl.feEnd & 0x01000000u)) t = kErrStream;   // no symbol clock at the front end: the stream cannot start
+        }
+        if (t == kOk) break;
+        if (t == kErrDmub || t == kErrArg || a == 2) { rc = t; break; }   // the last failure stands (the revert turns the link off first)
+        if (linkOff(x) == kErrDmub) rc = kErrDmub;
+        W(x, g.beCntl, beCntl(kConnB, false));
+    }
+    gP0Rl.rc = rc;
+    p2I2cLock(gPhx, 0);
+    snprintf(why, n, "retrain to 0x%x x4: %s after %u attempt(s): cr %u eq %u pattern 0x%02x vs %u pe %u status %02x %02x %02x after %02x %02x %02x, dmub %u (%s) mmio %u stray %u be=0x%x/0x%x fe=0x%x/0x%x",
+             rate, rcName(rc), gP0Rl.attempts, gP0Rl.rep.crLoops, gP0Rl.rep.eqLoops, gP0Rl.rep.pattern, gP0Rl.rep.vs, gP0Rl.rep.pe,
+             gP0Rl.rep.status[0], gP0Rl.rep.status[1], gP0Rl.rep.status[2], gP0Rl.rep.after[2], gP0Rl.rep.after[3], gP0Rl.rep.after[4],
+             gP0Rl.rep.dmubSent, gP0Rl.ringWhy ? gP0Rl.ringWhy : "ok", gP0Rl.rep.mmioWr, gP0Rl.strayWr, gP0Rl.beAfterTx, gP0Rl.beEnd, gP0Rl.feAfterTx, gP0Rl.feEnd);
+    IOLog("PhxBringup: pipe-0 %s\n", why);
+    return rc == kOk ? 0 : -1;
+}
+
 static phxp0::Env p0Env() {
     phxp0::Env e{};
     e.io = {gPhx, p2IoRd, p2IoWr, p2IoMmRd, p2IoMmWr, p2IoDelay};
@@ -76,6 +227,8 @@ static phxp0::Env p0Env() {
     e.p2Switching = gP2.switching;
     e.nowUs = p0NowUs;
     e.smu = p0Smu;
+    e.relink = p0Relink;
+    e.relinkReady = p0RelinkReady;
     return e;
 }
 
@@ -90,6 +243,10 @@ static void p0Rebase() {
 static const char *p0ResName(int r) { return phxp0::kResName[r >= 0 && r <= phxp0::kDark ? r : phxp0::kRefused]; }
 // b103: the plan for targetHz next to OTG1 (as it runs, or as e.otg1Next* says it will), under gP2Busy.
 static const phxp0::Plan &p0Pick(const phxp0::Env &e, uint32_t targetHz) {
+    if (p0IsUw()) {
+        const phxp0::Plan *p = phxp0::pick(e, gP0, kP0PlansUw, kP0NPlansUw, targetHz == 165 ? 165u : targetHz == 100 ? 100u : 60u);
+        return p ? *p : kP0PlanUw60;
+    }
     const phxp0::Plan *p = phxp0::pick(e, gP0, kP0Plans, kP0NPlans, targetHz == 144 ? 144u : 60u);
     return p ? *p : kP0Plan60;
 }
@@ -97,7 +254,7 @@ static const phxp0::Plan &p0Pick(const phxp0::Env &e, uint32_t targetHz) {
 static int p0MacRun(uint32_t targetHz, phxp0::MacOut *out, const char *who) {
     const phxp0::Env e = p0Env();
     const phxp0::Plan &tg = p0Pick(e, targetHz);
-    const int r = phxp0::macSet(e, gP0, kP0Plans, kP0NPlans, tg, static_cast<uint32_t>(gP0UclkMhz), out);
+    const int r = phxp0::macSet(e, gP0, p0Plans(), p0NPlans(), tg, static_cast<uint32_t>(gP0UclkMhz), out);
     if (out->rebase) p0Rebase();
     IOLog("PhxBringup: pipe-0 %s to %u (%s): %s stage %d flags 0x%x (round trip %d) now %u Hz: %s\n", who, targetHz, tg.info.name, p0ResName(r), out->stage,
           out->flags, out->rtRes, out->curHz, gP0.why);
@@ -133,7 +290,7 @@ static bool p0PairGate(char *why, size_t n) {
 static int p0PairSwitch(int from1Hz, int to1Hz, int (*sw)(void *, uint32_t), char *why, size_t n, bool *ran) {
     phxp0::PairSw o{};
     const phxp0::PairIo io = {nullptr, sw, p0PairRebase, p0PairLog};
-    const int r = phxp0::pairSwitch(p0Env(), gP0, kP0Plans, kP0NPlans, static_cast<uint32_t>(from1Hz), static_cast<uint32_t>(to1Hz),
+    const int r = phxp0::pairSwitch(p0Env(), gP0, p0Plans(), p0NPlans(), static_cast<uint32_t>(from1Hz), static_cast<uint32_t>(to1Hz),
                                     static_cast<uint32_t>(gP0UclkMhz), io, &o);
     strlcpy(why, o.why, n);
     *ran = o.ran;
@@ -146,7 +303,7 @@ static void p0PairCounts(uint32_t *postFails, uint32_t *rollbacks) { *postFails 
 static IOReturn phxPipe0SetModeFn(phx_pipe0_setmode *m) {
     if (!m || m->version != PHX_PIPE0_SETMODE_VERSION) return kIOReturnBadArgument;
     m->result = -1; m->stage = 0; m->cur_hz = 0; m->flags = 0; m->why[0] = 0;
-    if (m->target_hz != 60 && m->target_hz != 144) { strlcpy(m->why, "bad target (60 or 144)", sizeof m->why); return kIOReturnBadArgument; }
+    if (m->target_hz != 60 && m->target_hz != 144 && m->target_hz != 100 && m->target_hz != 165) { strlcpy(m->why, "bad target (60, 100, 144 or 165)", sizeof m->why); return kIOReturnBadArgument; }
     phxp0::MacOut o{};
     int err = 0;
     const int r = p0MacLocked(m->target_hz, &o, &err);
@@ -175,7 +332,7 @@ static int phxPipe0Sysctl SYSCTL_HANDLER_ARGS {
         if (!p2Up()) return ENXIO;
         if (!OSCompareAndSwap(0, 1, &gP2Busy)) return EBUSY;
         const phxp0::Plan &tg = p0Pick(p0Env(), static_cast<uint32_t>(gP0Mode));
-        r = phxp0::run(p0Env(), gP0, kP0Plans, kP0NPlans, tg, v);
+        r = phxp0::run(p0Env(), gP0, p0Plans(), p0NPlans(), tg, v);
         if ((r == phxp0::kDone || r == phxp0::kFellBack) && v != phxp0::kCmdSurvey) p0Rebase();
         IOLog("PhxBringup: debug.phxpipe0=%d target %d: %s stage %d: %s\n", v, gP0Mode, p0ResName(r), gP0.lastStage, gP0.why);
         OSCompareAndSwap(1, 0, &gP2Busy);
@@ -204,7 +361,7 @@ static int phxPipe0ModeSysctl SYSCTL_HANDLER_ARGS {
     if (err || !req->newptr)
         return err;
     if (proc_suser(req->p)) return EPERM;
-    if (v != 60 && v != 144) return EINVAL;
+    if (v != 60 && v != 144 && v != 100 && v != 165) return EINVAL;
     gP0Mode = v;
     return 0;
 }
@@ -272,7 +429,7 @@ SYSCTL_PROC(_debug, OID_AUTO, phxpipe0_live, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_
 static int phxPipe0StatSysctl SYSCTL_HANDLER_ARGS {
     (void)oidp; (void)arg1; (void)arg2;
     if (req->newptr) return EPERM;
-    char b[1536];   // b105: + refused_write= pair_post_fails= pair_rollbacks=; b106: + stream_wait / dig_fifo fields (worst case 1252 B)
+    char b[2048];   // b105: + refused_write= pair_post_fails= pair_rollbacks=; b106: + stream_wait / dig_fifo fields (worst case 1252 B)
     int len = phxp0::stat(gP0, gP0Enable, gP0Mode, b, sizeof b);
     if (len < 0) len = 0;
     if (len > static_cast<int>(sizeof b) - 1) len = sizeof b - 1;
@@ -290,7 +447,7 @@ static int phxPipe0PlanSysctl SYSCTL_HANDLER_ARGS {
     char *b = static_cast<char *>(IOMalloc(kN));
     if (!b) return ENOMEM;
     if (!OSCompareAndSwap(0, 1, &gP2Busy)) { IOFree(b, kN); return EBUSY; }
-    int len = phxp0::planDump(p0Env(), kP0Plans, kP0NPlans, b, kN);
+    int len = phxp0::planDump(p0Env(), p0Plans(), p0NPlans(), b, kN);
     OSCompareAndSwap(1, 0, &gP2Busy);
     if (len < 0) len = 0;
     if (len > kN - 1) len = kN - 1;

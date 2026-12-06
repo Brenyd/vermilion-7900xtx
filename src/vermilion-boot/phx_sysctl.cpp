@@ -20,6 +20,16 @@ static IOLock *gWaitSleepLock;   // b54: doWaitSeq sleeps on it with a deadline 
 // 64th BO checked whole; a non-zero page found that way turns mode 1 back on for good.
 static int gBoZero = 3;
 static volatile SInt64 gBoN, gBoBytesAll, gBoAllocNs, gBoZeroNs, gBoDirtyPages, gBoCheckedPages;
+// b135 debug.phxvram / debug.phxvram_stat (phx_globals.cpp gVramBo): root sets 1 before clients create BOs (the boot
+// daemon, before the WindowServer restart); BOs that exist keep their placement either way.
+SYSCTL_INT(_debug, OID_AUTO, phxvram, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramBo, 0, "1 = GPU-only BOs (VRAM domain, NO_CPU_ACCESS) live in card memory; 0 = system memory (default)");
+static int phxVramStatSysctl SYSCTL_HANDLER_ARGS {
+    char b[320];
+    snprintf(b, sizeof b, "on=%d pool=%llu MiB at %llu MiB | in use %lld MiB peak %lld MiB | BOs placed %lld fallback to system memory %lld | CPU maps refused %lld",
+             gVramBo, gVramPoolBytes >> 20, kVramPoolLo >> 20, gVramBoBytes >> 20, gVramBoPeak >> 20, gVramBoN, gVramBoFallback, gVramBoCpuRefused);
+    return SYSCTL_OUT(req, b, strlen(b) + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxvram_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxVramStatSysctl, "A", "b135 card-memory BO placement counters");
 SYSCTL_INT(_debug, OID_AUTO, phxbo_zero, CTLFLAG_RW | CTLFLAG_LOCKED, &gBoZero, 0, "BOCREATE clear: 1 bzero, 2 count non-zero pages then bzero, 3 none with every 64th BO checked (default), 0 none");
 static int phxBoStatsSysctl SYSCTL_HANDLER_ARGS {
     char b[256];
