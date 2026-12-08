@@ -15,7 +15,7 @@ for i in range(n):
     t = struct.unpack_from('<13H', b, 120)
     if os.environ.get('SMU_CLOCKS'):   # CurrClock[13]: gfx soc uclk fclk dclk0 vclk0 dclk1 vclk1 disp dpp dpref dcef dtb (MHz)
         c = struct.unpack_from('<13I', b, 0)
-        print(f"{time.strftime('%H:%M:%S')} clk gfx {c[0]} soc {c[1]} uclk {c[2]} fclk {c[3]} vclk0 {c[5]} disp {c[8]} dcef {c[11]} act {u16(104)}% socket {u16(116)} board {u16(118)} W", flush=True)
+        print(f"{time.strftime('%H:%M:%S')} clk gfx {c[0]} soc {c[1]} uclk {c[2]} fclk {c[3]} vclk0 {c[5]} disp {c[8]} dcef {c[11]} act {u16(104)}% socket {u16(116)} board {u16(118)} W | gfx avg target {u16(52)} preDs {u16(54)} postDs {u16(56)} mem avg {u16(62)}/{u16(64)}", flush=True)
         if i + 1 < n: time.sleep(dt)
         continue
     print(f"{time.strftime('%H:%M:%S')} act gfx {u16(104)}% gfxclk avg {u16(56)} MHz (cur {struct.unpack_from('<I', b, 0)[0]}) "

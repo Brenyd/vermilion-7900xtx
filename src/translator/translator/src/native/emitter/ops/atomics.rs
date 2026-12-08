@@ -140,12 +140,14 @@ impl Emitter {
             return self.bitcast_pointer_to_atomic_i32(ptr_arg, ptr, instructions);
         }
 
-        let LlType::Struct(fields) = pointee else {
+        // A pointer to an aggregate whose first scalar is the atomic word: a struct, or (Rise of the Tomb Raider's
+        // compute kernels) an array such as [1 x i32]. The loop below walks first fields / first elements.
+        if !matches!(pointee, LlType::Struct(_) | LlType::Array(_, _)) {
             return Err(format!(
                 "native emitter: atomic i{width} pointer targets {pointee:?}"
             ));
-        };
-        let mut field = LlType::Struct(fields);
+        }
+        let mut field = pointee;
         let mut depth = 0usize;
         loop {
             field = self.resolve_type(&field)?;

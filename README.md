@@ -43,14 +43,14 @@ daemon) is upstream's work and is described further down.
 | | |
 |---|---|
 | **Works** | Metal acceleration · both monitors from boot, 3440x1440@165 and 3840x2160@60 at the same time · GPU buffers in the card's own memory (23 GB Metal working set) · the card reports as "AMD Radeon RX 7900 XTX" |
-| **Limits** | The GPU clocks stay low under load (see [Performance](#performance)) · the 4K monitor has no double buffering, so it can tear · 165 Hz runs at 8 bits per colour · going from 165 Hz to a lower rate needs a reboot · buffers placed in card memory are not cleared first |
+| **Limits** | the 4K monitor has no double buffering, so it can tear · 165 Hz runs at 8 bits per colour · going from 165 Hz to a lower rate needs a reboot · buffers placed in card memory are not cleared first |
 | **Not yet** | Sleep / wake · HDMI / DisplayPort audio from the GPU · a third or fourth monitor |
 
-Verified on the machine above in December 2026 with boot kext build 136.
+Verified on the machine above in December 2026 with boot kext build 137.
 
 ## What this fork changes
 
-Boot kext builds 128 to 136; the full notes for each are in
+Boot kext builds 128 to 137; the full notes for each are in
 [`src/vermilion-boot/CHANGELOG.md`](src/vermilion-boot/CHANGELOG.md), and the longer write-up is in
 [docs/XTX.md](docs/XTX.md).
 
@@ -112,11 +112,20 @@ Geekbench 6.7.1, Metal, same boot, same build (136). The only difference is `deb
 During the second run the driver placed 2,486 buffers in card memory (peak 659 MiB) with no fallbacks and no
 mapping failures.
 
-**What is still on the table.** Under load on macOS the graphics clock sits at about 1200 MHz and the memory clock
-at 456 MHz, drawing at most 147 W. On Linux the same card reaches about 2770 MHz and 1249 MHz at 250 to 347 W, and
-scores about 214,000 in Geekbench 7.1 Vulkan (a different Geekbench version and API, so not directly comparable:
-[docs/xtx/linux-benchmarks.md](docs/xtx/linux-benchmarks.md)). Why the clocks do not ramp on macOS is not yet
-known.
+**Clocks.** Under a game load the card runs at about 3050 MHz graphics clock and 1249 MHz memory clock, drawing
+about 300 W, the same range as Linux on this card. An earlier version of this page said the clocks stay at
+1200 MHz; that was a measuring mistake (the logger read a field that is not the live graphics clock) and
+`tools/phxctl/smumetrics.py` now prints the averaged clock Linux reports. Linux scores about 214,000 in Geekbench 7.1
+Vulkan on the same card (a different Geekbench version and API, so not directly comparable:
+[docs/xtx/linux-benchmarks.md](docs/xtx/linux-benchmarks.md)).
+
+**Games.** Rise of the Tomb Raider (Feral, Metal) went from crashing, corrupt terrain and 1 to 2 fps to playable
+at 3440x1440. What it took, all of it general: a buffer handle table that grows on demand (boot kext b137, Mesa patch
+0019), atomics on threadgroup arrays in the shader translator, hierarchical depth off by default in RADV (patch
+0020; a workaround, the cause is not known), a shader disk cache that works for apps started at login such as Steam,
+and real loops instead of a whole-function state machine for compute shaders the translator's first structuring pass
+declines (two light-culling kernels took 405 ms and 141 ms per frame in that form). No frame rate was recorded
+after the fix.
 
 ## Trying the pieces
 
@@ -179,7 +188,7 @@ Acidanthera's tools: see [CREDITS.md](CREDITS.md) for what came from each.
 
 ## Roadmap
 
-- **GPU clocks that ramp under load**, the largest remaining performance gap.
+- **Hierarchical depth in RADV**, off for now because it corrupts terrain in Rise of the Tomb Raider.
 - **Clearing card-memory buffers** on the GPU before they are handed out.
 - **Double buffering on the 4K head.**
 - **Sleep and wake.** Today the machine has to be kept awake ([INSTALL.md](docs/INSTALL.md#10-known-limits)).

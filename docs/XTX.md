@@ -1,7 +1,7 @@
 # The RX 7900 XTX port
 
 What this fork adds to upstream Vermilion, how each piece works, and how to switch it on. The build-by-build notes
-are in [`src/vermilion-boot/CHANGELOG.md`](../src/vermilion-boot/CHANGELOG.md) (builds 128 to 136).
+are in [`src/vermilion-boot/CHANGELOG.md`](../src/vermilion-boot/CHANGELOG.md) (builds 128 to 137).
 
 Everything here was done on one machine:
 
@@ -110,18 +110,27 @@ about 214,000, OpenCL about 39,000, vkmark about 24,700. These are a different G
 APIs, so they show the order of magnitude and nothing more. Geekbench 7 would not start its Metal test on this
 setup; the reason has not been looked into.
 
-### The remaining gap: clocks
+### Clocks
 
-| Under load | macOS (this driver) | Linux (amdgpu) |
+Under a game load (Rise of the Tomb Raider, 3440x1440) the power firmware reports about 3050 MHz average graphics
+clock, 1249 MHz memory clock and about 300 W, the same range as Linux amdgpu on this card. An earlier version of
+this section said the clocks stay at 1200 MHz and 456 MHz. That was a measuring mistake: the logger printed
+`CurrClock[0]`, which is not the live graphics clock. `tools/phxctl/smumetrics.py` now also prints the averaged
+graphics clock (the value Linux reports), and [`gpuload.sh`](../tools/xtx/gpuload.sh) logs it once a second.
+
+### Games: what Rise of the Tomb Raider needed
+
+| Symptom | Cause | Fix |
 |---|---|---|
-| Graphics clock | about 1200 MHz, flat | up to about 2770 MHz |
-| Memory clock | 456 MHz, flat | 1249 MHz |
-| Power | up to 147 W | 250 to 347 W |
+| Crash shortly after loading | The boot kext's buffer handle table was fixed at 4,096 entries | Tables start at 4,096 and double on demand up to 2^20 (b137, Mesa patch 0019); `sysctl debug.phxvm` prints the doublings |
+| Missing effects | Two compute kernels using atomics on threadgroup arrays did not translate | The translator accepts an array as the pointee of an atomic |
+| Corrupt terrain | Hierarchical depth (HTILE HiZ) in RADV | Off by default on Darwin (patch 0020); `RADV_DARWIN_HIZ=1` turns it back on. A workaround: the cause is not known |
+| Shaders recompiled on every launch from Steam | Apps started at login inherit a shader cache directory they cannot write | The Metal plugin drops an unwritable `MESA_SHADER_CACHE_DIR` |
+| 1 to 2 fps | Two light-culling kernels (405 ms and 141 ms per frame) were emitted as one loop over a switch of every block | The whole-function dispatch is declined so the SPIR-V level structurer emits real loops; `METAL2VULKAN_WHOLE_CFG=1` restores the old order |
 
-The card's power firmware does not raise the clocks on macOS. The cause is not known. A guess, not a finding: the
-driver may be missing part of the handshake Linux performs (soft limits, allowed features, or the display hand-off
-that permits memory clock switches). [`tools/xtx/smuinfo.sh`](../tools/xtx/smuinfo.sh) and
-[`gpuload.sh`](../tools/xtx/gpuload.sh) are the read-only tools used to measure this.
+The last one was found with the plugin's pass timer, which now also times compute dispatches (rows with `fmt 9999`):
+`touch /tmp/nvmtl-passtime-request` while the app is in front, then read `$TMPDIR/nvmtl-passtime-<pid>.log`. No frame
+rate was recorded after the fix; the game went from unplayable to playable.
 
 ## 6. Switching things on
 
@@ -163,7 +172,7 @@ your own copy of AMD's firmware; build the boot kext once before compiling it.
 
 ## 8. Open items
 
-- Clocks do not ramp under load (section 5).
+- Hierarchical depth is off in RADV (section 5).
 - Card-memory buffers are not cleared.
 - No double buffering on the 4K head.
 - 165 Hz at 8 bits per colour; leaving 165 Hz needs a reboot.

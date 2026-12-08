@@ -1,0 +1,93 @@
+From c8062b9694cd8f3b60f72462328bb9ca8182dcf3 Mon Sep 17 00:00:00 2001
+From: Brenyd <Brenyd@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:57:13 -0500
+Subject: [PATCH] radv/darwin: N48N_MAX_BOS is a ceiling of 2^20 (kext b137
+ grows its tables)
+
+Rise of the Tomb Raider ran out of the 4096 per-client BO handles. The
+kext's table now grows on demand; the handle-indexed array here is
+calloc'ed, so the larger bound costs address space only. The mock keeps
+its own fixed table.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ include/darwin/navi48_native_abi.h     |  2 +-
+ src/amd/common/darwin/ac_darwin_mock.c | 13 +++++++------
+ 2 files changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/include/darwin/navi48_native_abi.h b/include/darwin/navi48_native_abi.h
+index 0ca139d..aa72f58 100644
+--- a/include/darwin/navi48_native_abi.h
++++ b/include/darwin/navi48_native_abi.h
+@@ -29,7 +29,7 @@
+ #define N48N_ABI_MINOR     11u           /* 1.11 (kext 0.0.661, M6 Stage 1b): selectors 22..26 N48N_SEL_SCANX_* - the scanout of INSTANCE 2 (the monitor B: HUBP2 / OTG2), poll-only, behind the boot-args navi48-m6=1 AND navi48-m6flip=1 (a latch OFF answers every one with Unsupported and touches nothing); N48N_SCANQ_M6FLIP in scan_query.flags says both are on; no struct changes. 1.10 (kext 0.0.640, GPU-apps G4): n48n_info.reserved[3..7] report the session's VRAM budget (N48N_INFO_R_* / N48N_BUDGET_* below), so a user-space allocator (Mesa/RADV) can size its VRAM heap; no selector, no struct size changes. A third client role (APP, a non-root uid >= 501 process on the kernel allow-list) exists behind the boot-args navi48-apps=1 + navi48-multisession=1: it reaches selectors 0, 1, 3..8 and 21 only (never ReadRegs 2, never scanout 9..14, never 15..20); a refused selector is kIOReturnNotPrivileged. 1.9 (kext 0.0.612): selector 21 N48N_SEL_BO_IMPORT_HOST (milestone #11 step 11c: import a page-aligned range of the CALLER's address space as a SYSTEM-memory BO; limits 64 MiB per BO, 256 MiB per client), the class of the N48N user client is renamed IOAccelNavi48NativeClient (WindowServer's sandbox admits iokit-open only for IOAccel* classes; the service name and type 'N48N' are unchanged), and a uid-88 caller is admitted behind the boot-arg navi48-metal-ws=1; 1.8 (kext 0.0.610): selectors 19 N48N_SEL_METAL_NUB_PUBLISH and 20 N48N_SEL_METAL_NUB_WITHDRAW (milestone #9 route A: the software Navi48MetalNub the aux accelerator kext matches; published only on demand, only with the boot-arg navi48-metal=1); 1.7 (kext 0.0.609): HELD mode for row 120: selector 17 N48N_SEL_MODE_HOLD (enter row 120 and RETURN with the mode up, a scanout client may then Acquire and present at 120 Hz) and selector 18 N48N_SEL_MODE_RELEASE (end it, wait, return the final result); verdict 16 HELD, deny 25 / 26, N48N_HOLD_* words; the result's former reserved0 / reserved1 (offsets 204 / 252) are hold_end / hold_flags (the size stays 512 B); 1.6 (kext 0.0.608): row 120's blanked-transition underflow reads, DIO attribution and lock-hold witness code in the result's former reserved[8] (the size stays 512 B); 1.5 (kext 0.0.607): row 120 (the 1440p 120 Hz trial) runs behind the boot-arg navi48-row120=1 with the clock hold (P4); the result's ext.reserved words carry the hold report (its size is unchanged); new deny reasons 22 / 23, verdict 15, flags 22..24; 1.4 (kext 0.0.606): selector 16's result grows from 256 to 512 B (underflow / resync / OTG-lock report) and it accepts the rows 1 (DP1 resync) and 2 (V_TOTAL under the OTG lock) and a flags word; 1.3 (kext 0.0.605): the timed mode-trial selector 16, native-S2d; 1.2 (kext 0.0.604): the DAL experiment selector 15, native-S2-DISPCLK; 1.1 (kext 0.0.603): the scanout selectors 9..14, native-S2a. Reported when Hello asks (below) and in n48n_info.reserved[2]. */
+ #define N48N_HELLO_F_MINOR (1u << 8)     /* Hello flags bit 8: "report the minor": out[0] = ABI | (MINOR << 16). Without it out[0] is exactly the major, as in v1.0. Bit 8, not 0: flags = 1, which T1 leg 1 sends and expects refused, still is. */
+ #define N48N_MAX_IBS       64u
+-#define N48N_MAX_BOS       4096u            /* handles 1..4095; 0 is never valid */
++#define N48N_MAX_BOS       (1u << 20)       /* ceiling on handles; 0 is never valid. The kext's table grows on demand (b137; was 4096) */
+ #define N48N_MAX_CTX       64u              /* ids 1..64 */
+ #define N48N_FENCE_SLOTS   16u
+ #define N48N_WAIT_CAP_NS   2000000000ull
+diff --git a/src/amd/common/darwin/ac_darwin_mock.c b/src/amd/common/darwin/ac_darwin_mock.c
+index 240f202..7de9b69 100644
+--- a/src/amd/common/darwin/ac_darwin_mock.c
++++ b/src/amd/common/darwin/ac_darwin_mock.c
+@@ -25,6 +25,7 @@
+ #include <unistd.h>
+ 
+ #define MOCK_MAX_MAPS 4096
++#define MOCK_MAX_BOS 4096u /* the mock keeps a fixed table */
+ #define MOCK_VIS_TOTAL (168ull << 20)
+ #define MOCK_HI_TOTAL (15ull << 30)
+ #define MOCK_GTT_CAP (512ull << 20)
+@@ -52,7 +53,7 @@ struct mock_map {
+ struct mock {
+    pthread_mutex_t lock;
+    bool hello;
+-   struct mock_bo bo[N48N_MAX_BOS];
++   struct mock_bo bo[MOCK_MAX_BOS];
+    struct mock_map maps[MOCK_MAX_MAPS];
+    bool ctx[N48N_MAX_CTX + 1];
+    uint64_t vis_used, hi_used, gtt_used;
+@@ -114,7 +115,7 @@ mock_trace(void)
+ static struct mock_bo *
+ find_bo(struct mock *m, uint32_t h)
+ {
+-   if (h == 0 || h >= N48N_MAX_BOS || !m->bo[h].used)
++   if (h == 0 || h >= MOCK_MAX_BOS || !m->bo[h].used)
+       return NULL;
+    return &m->bo[h];
+ }
+@@ -161,9 +162,9 @@ do_bo_create(struct mock *m, const struct n48n_gem_create_in *in, uint64_t *sout
+    }
+ 
+    uint32_t h = 1;
+-   while (h < N48N_MAX_BOS && m->bo[h].used)
++   while (h < MOCK_MAX_BOS && m->bo[h].used)
+       h++;
+-   if (h >= N48N_MAX_BOS)
++   if (h >= MOCK_MAX_BOS)
+       return ACD_KR_NO_RESOURCES;
+ 
+    void *mem = NULL;
+@@ -630,7 +631,7 @@ mock_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const voi
+       inf.va_low_last = 0x7FFFFFFFFFFFull;
+       inf.va_high_first = 0xFFFF800000000000ull;
+       inf.va_high_last = 0xFFFFFFFFFFFFFFFFull;
+-      inf.max_bos = N48N_MAX_BOS;
++      inf.max_bos = MOCK_MAX_BOS;
+       inf.fence_slots = N48N_FENCE_SLOTS;
+       memcpy(stout, &inf, sizeof(inf));
+       *stoutsz = sizeof(inf);
+@@ -772,7 +773,7 @@ static void
+ mock_close(void *ctx)
+ {
+    struct mock *m = ctx;
+-   for (uint32_t h = 1; h < N48N_MAX_BOS; h++)
++   for (uint32_t h = 1; h < MOCK_MAX_BOS; h++)
+       if (m->bo[h].used)
+          free(m->bo[h].mem);
+    fprintf(stderr, "radv-darwin: mock client closed: %llu submits, %llu seqs\n",
+-- 
+2.50.1 (Apple Git-155)
+

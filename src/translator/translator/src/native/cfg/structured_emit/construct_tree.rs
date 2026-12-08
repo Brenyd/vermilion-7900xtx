@@ -66,6 +66,15 @@ pub(in crate::native) fn renest_whole_cfg_dispatch(
     if blocks.is_empty() {
         return Err("construct-tree:whole-cfg-empty".to_string());
     }
+    // The whole-CFG dispatch turns the function into one loop over a switch of every block: valid, but each block
+    // transition is a loop iteration that carries every live value, and a GPU wave runs it once per distinct state.
+    // Rise of the Tomb Raider's two light-culling kernels spent 405 ms and 141 ms per frame in it. Declining here
+    // leaves the source CFG to the SPIR-V level structurer (reloop_nest), which emits real loops for any reducible
+    // graph; the raw relooper still takes what that declines. METAL2VULKAN_WHOLE_CFG=1 restores the old order.
+    #[cfg(not(test))]
+    if std::env::var_os("METAL2VULKAN_WHOLE_CFG").is_none() {
+        return Err("construct-tree:whole-cfg-deferred-to-nest".to_string());
+    }
     if blocks.len() > CROSS_ARM_EDGE_MAX_BLOCKS {
         return Err(format!(
             "construct-tree:whole-cfg-block-limit blocks={} limit={CROSS_ARM_EDGE_MAX_BLOCKS}",

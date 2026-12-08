@@ -285,8 +285,8 @@ public:
             o += snprintf(b + o, n - o, "BO MB: vis %lld hi %lld gtt %lld host %lld; TLB invalidation timeouts %d, longest wait %u us\n",
                           gBoBytes[0] >> 20, gBoBytes[1] >> 20, gBoBytes[2] >> 20, gBoBytes[3] >> 20, gVmInvTimeouts, gVmInvMaxUs);
         if (o > 0 && static_cast<size_t>(o) < n)
-            o += snprintf(b + o, n - o, "BO create refused: vis %d hi %d gtt %d handles %d pages %d; VRAM placed as GTT (vis full) %d; last: %s\n",
-                          gBoFails[0], gBoFails[1], gBoFails[2], gBoFails[3], gBoFails[4], gBoVisToGtt, gBoLastFail[0] ? gBoLastFail : "none");
+            o += snprintf(b + o, n - o, "BO create refused: vis %d hi %d gtt %d handles %d pages %d; VRAM placed as GTT (vis full) %d; table doublings: BO %d map %d; last: %s\n",
+                          gBoFails[0], gBoFails[1], gBoFails[2], gBoFails[3], gBoFails[4], gBoVisToGtt, gTabGrows[0], gTabGrows[1], gBoLastFail[0] ? gBoLastFail : "none");
         return o; }
 private:
     uint32_t ptPoolNext{0};               // navi31: next free 64 KiB chunk of PHX_VRAM_PT_*
@@ -477,6 +477,12 @@ private:
         return false; }
     Bo *bos{nullptr};      // PHXN_MAX_BOS entries, index = handle
     Map *maps{nullptr};    // kMaxMaps entries
+    uint32_t bosTop{1};    // b137: one past the highest handle ever used; the table scans stop here
+    int mapsTop{0};        // b137: one past the highest map slot ever used
+    uint32_t bosCap{0};    // b137: entries allocated in bos / maps; doubled by growBos / growMaps under the client lock
+    int mapsCap{0};
+    bool growBos();
+    bool growMaps();
     bool ctx[PHXN_MAX_CTX + 1]{};
     uint64_t visUsed{0}, hiUsed{0}, gttUsed{0}, hostUsed{0};
     task_t task{nullptr};

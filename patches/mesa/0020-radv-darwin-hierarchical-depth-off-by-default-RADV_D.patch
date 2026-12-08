@@ -1,0 +1,35 @@
+From 1cf0797cfb95bb6e3961e11c6f97348056664cd5 Mon Sep 17 00:00:00 2001
+From: Brenyd <Brenyd@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:29:57 -0500
+Subject: [PATCH] radv/darwin: hierarchical depth off by default
+ (RADV_DARWIN_HIZ=1 re-enables)
+
+Rise of the Tomb Raider through the Metal plugin drew terrain with 8x8
+holes on Navi 31; RADV_DEBUG=nohiz cures it. Cause not yet known.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/amd/vulkan/radv_instance.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/amd/vulkan/radv_instance.c b/src/amd/vulkan/radv_instance.c
+index 8d42262..4e77ee2 100644
+--- a/src/amd/vulkan/radv_instance.c
++++ b/src/amd/vulkan/radv_instance.c
+@@ -275,6 +275,13 @@ radv_CreateInstance(const VkInstanceCreateInfo *pCreateInfo, const VkAllocationC
+    simple_mtx_init(&instance->shader_dump_mtx, mtx_plain);
+ 
+    parse_debug_bitset(os_get_option("RADV_DEBUG"), radv_debug_options, instance->debug_flags);
++#ifdef __APPLE__
++   /* Vermilion: hierarchical depth (HTILE) off by default. Rise of the Tomb Raider through the Metal plugin drew terrain
++    * with 8x8-pixel holes on Navi 31 until RADV_DEBUG=nohiz (2026-12-05); the cause is not known yet.
++    * RADV_DARWIN_HIZ=1 turns it back on for testing. */
++   if (!debug_get_bool_option("RADV_DARWIN_HIZ", false))
++      BITSET_SET(instance->debug_flags, RADV_DEBUG_NO_HIZ);
++#endif
+    instance->perftest_flags = parse_debug_string(os_get_option("RADV_PERFTEST"), radv_perftest_options);
+    instance->experimental_flags = parse_debug_string(os_get_option("RADV_EXPERIMENTAL"), radv_experimental_options);
+    instance->trap_excp_flags = parse_debug_string(os_get_option("RADV_TRAP_HANDLER_EXCP"), radv_trap_excp_options);
+-- 
+2.50.1 (Apple Git-155)
+

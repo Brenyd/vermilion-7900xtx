@@ -181,9 +181,43 @@ bool IOAccelPhxNativeClient::initWithTask(task_t owningTask, void *securityID, U
     privileged = clientHasPrivilege(owningTask, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
     task = owningTask;
     lock = IOLockAlloc();
-    bos = static_cast<Bo *>(IOMallocZero(sizeof(Bo) * PHXN_MAX_BOS));
-    maps = static_cast<Map *>(IOMallocZero(sizeof(Map) * kMaxMaps));
+    bos = static_cast<Bo *>(IOMallocZero(sizeof(Bo) * kTabInit));
+    maps = static_cast<Map *>(IOMallocZero(sizeof(Map) * kTabInit));
+    if (bos) bosCap = kTabInit;
+    if (maps) mapsCap = static_cast<int>(kTabInit);
     return lock && bos && maps;
+}
+
+// b137: the tables double when full (client lock held; no Bo * / Map & is held across a call). A zeroed entry is an
+// unused one, as it was with the fixed tables.
+bool IOAccelPhxNativeClient::growBos() {
+    if (bosCap >= PHXN_MAX_BOS)
+        return false;
+    const uint32_t n = bosCap * 2 > PHXN_MAX_BOS ? PHXN_MAX_BOS : bosCap * 2;
+    Bo *nb = static_cast<Bo *>(IOMallocZero(sizeof(Bo) * n));
+    if (!nb)
+        return false;
+    bcopy(bos, nb, sizeof(Bo) * bosCap);
+    IOFree(bos, sizeof(Bo) * bosCap);
+    bos = nb;
+    bosCap = n;
+    OSIncrementAtomic(&gTabGrows[0]);
+    return true;
+}
+
+bool IOAccelPhxNativeClient::growMaps() {
+    if (mapsCap >= kMaxMaps)
+        return false;
+    const int n = mapsCap * 2 > kMaxMaps ? kMaxMaps : mapsCap * 2;
+    Map *nm = static_cast<Map *>(IOMallocZero(sizeof(Map) * static_cast<size_t>(n)));
+    if (!nm)
+        return false;
+    bcopy(maps, nm, sizeof(Map) * static_cast<size_t>(mapsCap));
+    IOFree(maps, sizeof(Map) * static_cast<size_t>(mapsCap));
+    maps = nm;
+    mapsCap = n;
+    OSIncrementAtomic(&gTabGrows[1]);
+    return true;
 }
 
 bool IOAccelPhxNativeClient::start(IOService *provider) {
@@ -199,7 +233,7 @@ bool IOAccelPhxNativeClient::start(IOService *provider) {
 void IOAccelPhxNativeClient::freeAll() {
     if (!bos)
         return;
-    for (uint32_t h = 1; h < PHXN_MAX_BOS; h++)
+    for (uint32_t h = 1; h < bosTop; h++)
         if (bos[h].used()) {
             const Bo &b = bos[h];
             OSAddAtomic64(-static_cast<SInt64>(b.size), &gBoBytes[b.host ? 3 : b.domain == 2 ? 2 : (b.bits & PHXN_PLACED_HI_POOL) ? 1 : 0]);
@@ -242,16 +276,16 @@ void IOAccelPhxNativeClient::free() {
     if (sessionClaimed && owner)
         owner->releaseSession();
     if (bos)
-        IOFree(bos, sizeof(Bo) * PHXN_MAX_BOS);
+        IOFree(bos, sizeof(Bo) * bosCap);
     if (maps)
-        IOFree(maps, sizeof(Map) * kMaxMaps);
+        IOFree(maps, sizeof(Map) * static_cast<size_t>(mapsCap));
     if (lock)
         IOLockFree(lock);
     IOUserClient::free();
 }
 
 IOAccelPhxNativeClient::Bo *IOAccelPhxNativeClient::findBo(uint32_t h) {
-    if (h == 0 || h >= PHXN_MAX_BOS || !bos[h].used() || bos[h].freeSeq)
+    if (h == 0 || h >= bosTop || !bos[h].used() || bos[h].freeSeq)
         return nullptr;
     return &bos[h];
 }
@@ -432,7 +466,7 @@ IOReturn IOAccelPhxNativeClient::doReadRegs(IOExternalMethodArguments *a) {
 IOReturn IOAccelPhxNativeClient::boRefused(int cause, uint64_t size, uint64_t domains, uint64_t flags, IOReturn r) {
     OSIncrementAtomic(&gBoFails[cause]);
     uint32_t live = 0;
-    for (uint32_t i = 1; i < PHXN_MAX_BOS; i++) live += bos[i].used();
+    for (uint32_t i = 1; i < bosTop; i++) live += bos[i].used();
     char name[32]; proc_selfname(name, sizeof name);
     snprintf(gBoLastFail, sizeof gBoLastFail, "pid %d %s: %llu KiB domains 0x%llx flags 0x%llx cause %d (client vis %llu/%llu MiB, hi %llu MiB, gtt %llu MiB, BOs %u)",
              proc_selfpid(), name, size >> 10, domains, flags, cause, visUsed >> 20, kVisTotal >> 20, hiUsed >> 20, gttUsed >> 20, live);
@@ -498,9 +532,9 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
     }
 
     uint32_t h = 1;
-    while (h < PHXN_MAX_BOS && bos[h].used())
+    while (h < bosTop && bos[h].used())
         h++;
-    if (h >= PHXN_MAX_BOS)
+    if (h >= bosCap && !growBos())
         return boRefused(3, size, d, f, kIOReturnNoResources);
 
     if (pool == &hiUsed && gVramBo && gVramPool) {   // b135: card memory for a GPU-only BO
@@ -514,6 +548,7 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
             *pool += size;
             OSAddAtomic64(static_cast<SInt64>(size), &gBoBytes[1]);
             bos[h] = Bo{nullptr, size, domain, PHXN_PLACED_HI_POOL, nullptr, false};
+            if (h >= bosTop) bosTop = h + 1;
             bos[h].vram = true; bos[h].vramOff = voff;
             a->scalarOutput[0] = h;
             a->scalarOutput[1] = size;
@@ -560,6 +595,7 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
     *pool += size;
     OSAddAtomic64(static_cast<SInt64>(size), &gBoBytes[pool == &visUsed ? 0 : pool == &hiUsed ? 1 : 2]);
     bos[h] = Bo{md, size, domain, bits, static_cast<uint8_t *>(md->getBytesNoCopy()), false};
+    if (h >= bosTop) bosTop = h + 1;
     a->scalarOutput[0] = h;
     a->scalarOutput[1] = size;
     a->scalarOutput[2] = domain;
@@ -596,7 +632,7 @@ IOReturn IOAccelPhxNativeClient::doBoFree(IOExternalMethodArguments *a) {
 
 void IOAccelPhxNativeClient::finishFree(uint32_t h) {
     Bo *b = &bos[h];
-    for (int i = 0; i < kMaxMaps; i++)
+    for (int i = 0; i < mapsTop; i++)
         if (maps[i].used && maps[i].handle == h) {
             if (maps[i].unmapSeq) { maps[i].unmapSeq = 0; deferred--; }
             maps[i].used = false;
@@ -623,7 +659,7 @@ void IOAccelPhxNativeClient::reap() {
     if (r == reapedAt)
         return;
     reapedAt = r;
-    for (int i = 0; i < kMaxMaps && deferred; i++)
+    for (int i = 0; i < mapsTop && deferred; i++)
         if (maps[i].used && maps[i].unmapSeq && maps[i].unmapSeq <= r) {
             maps[i].unmapSeq = 0;
             maps[i].used = false;
@@ -631,7 +667,7 @@ void IOAccelPhxNativeClient::reap() {
             if (vmid)
                 owner->vmUnmap(vmid, maps[i].va, maps[i].size);
         }
-    for (uint32_t h = 1; h < PHXN_MAX_BOS && deferred; h++)
+    for (uint32_t h = 1; h < bosTop && deferred; h++)
         if (bos[h].used() && bos[h].freeSeq && bos[h].freeSeq <= r) {
             deferred--;
             finishFree(h);
@@ -654,7 +690,7 @@ bool IOAccelPhxNativeClient::waitRetired(uint64_t s, const char *why) {
 // A new map over a VA the client already released (an unmap or a BO free still waiting for the GPU): the old PTEs may
 // still be read by work in flight, so that one release is finished now, waiting for its seqno as the old code did.
 bool IOAccelPhxNativeClient::settleOverlaps(uint64_t va, uint64_t size) {
-    for (int i = 0; i < kMaxMaps; i++) {
+    for (int i = 0; i < mapsTop; i++) {
         Map &m = maps[i];
         if (!m.used || !(va < m.va + m.size && m.va < va + size))
             continue;
@@ -705,9 +741,9 @@ IOReturn IOAccelPhxNativeClient::doBoImportHost(IOExternalMethodArguments *a) {
     if (size > kHostMaxBo || hostUsed + size > kHostCap)
         return kIOReturnNoMemory;
     uint32_t h = 1;
-    while (h < PHXN_MAX_BOS && bos[h].used())
+    while (h < bosTop && bos[h].used())
         h++;
-    if (h >= PHXN_MAX_BOS)
+    if (h >= bosCap && !growBos())
         return kIOReturnNoResources;
     IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(va, size, kIODirectionInOut, task);
     if (!md)
@@ -720,6 +756,7 @@ IOReturn IOAccelPhxNativeClient::doBoImportHost(IOExternalMethodArguments *a) {
     hostUsed += size;
     OSAddAtomic64(static_cast<SInt64>(size), &gBoBytes[3]);
     bos[h] = Bo{md, size, 2, 0, nullptr, true};
+    if (h >= bosTop) bosTop = h + 1;
     a->scalarOutput[0] = h;
     a->scalarOutput[1] = size;
     a->scalarOutput[2] = 0;
@@ -759,7 +796,7 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
         if (deferred && !settleOverlaps(va, v->map_size))
             return kIOReturnTimeout;
         int freei = -1;
-        for (int i = 0; i < kMaxMaps; i++) {
+        for (int i = 0; i < mapsTop; i++) {
             if (!maps[i].used) {
                 if (freei < 0)
                     freei = i;
@@ -769,10 +806,13 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
                 mapComplain("refused (overlaps a live map)", v->va_address, v->map_size, v->operation, v->flags, kIOReturnBadArgument);
                 return kIOReturnBadArgument; }
         }
+        if (freei < 0 && (mapsTop < mapsCap || growMaps()))
+            freei = mapsTop;
         if (freei < 0) {
             mapComplain("refused (map table full)", v->va_address, v->map_size, v->operation, v->flags, kIOReturnNoMemory);
             return kIOReturnNoMemory; }
         maps[freei] = Map{true, v->handle, va, v->map_size, v->offset_in_bo, v->flags};
+        if (freei >= mapsTop) mapsTop = freei + 1;
         if (owner->gpuReady()) {
             const IOReturn r = !ensureVmid() ? kIOReturnNoResources
                              : b->scanSlot ? owner->vmMapVram(vmid, va, b->scanVram + v->offset_in_bo, v->map_size)
@@ -786,7 +826,7 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
         }
         return kIOReturnSuccess;
     }
-    for (int i = 0; i < kMaxMaps; i++) {
+    for (int i = 0; i < mapsTop; i++) {
         if (maps[i].used && !maps[i].unmapSeq && maps[i].handle == v->handle && maps[i].va == va && maps[i].size == v->map_size) {
             if (vmid && owner->gpuRetired() < lastSeq) {   // b52: cleared by reap() once the GPU is past it
                 maps[i].unmapSeq = lastSeq;
@@ -838,7 +878,7 @@ bool IOAccelPhxNativeClient::ibCovered(uint64_t vaCanon, uint64_t bytes) {
     const uint64_t end = cur + bytes;
     while (cur < end) {
         bool ok = false;
-        for (int i = 0; i < kMaxMaps; i++) {
+        for (int i = 0; i < mapsTop; i++) {
             const Map &mp = maps[i];
             if (mp.used && !mp.unmapSeq && !bos[mp.handle].freeSeq && (mp.flags & PHX_AMDGPU_VM_PAGE_EXECUTABLE) && cur >= mp.va && cur < mp.va + mp.size) {
                 cur = mp.va + mp.size < end ? mp.va + mp.size : end;
@@ -919,7 +959,7 @@ IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
         // WindowServer frame dumped its IBs and the log held nothing else (2026-10-20)
         if (owner->debugEnabled() && emitted < 4) {
             for (uint32_t i = 0; i < h.num_ibs; i++) {
-                for (int m = 0; m < kMaxMaps; m++) {
+                for (int m = 0; m < mapsTop; m++) {
                     if (!maps[m].used || va[i] < maps[m].va || va[i] >= maps[m].va + maps[m].size)
                         continue;
                     Bo *bo = findBo(maps[m].handle);

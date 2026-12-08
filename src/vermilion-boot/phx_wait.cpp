@@ -10,7 +10,7 @@ void IOAccelPhxNativeClient::flushBos() {
     if (!mode)
         return;
     uint64_t bytes = 0;
-    for (uint32_t h = 1; h < PHXN_MAX_BOS; h++) {
+    for (uint32_t h = 1; h < bosTop; h++) {
         // host imports: the CPU's own pages, which the GPU reads and writes snooped. Mode 3 flushes them too, through
         // a kernel mapping made for the purpose: whether a CPU read after the GPU wrote (the display pipe's copy of
         // WindowServer's frame) can still hit stale cache lines (2026-10-25, 64-byte runs of old pixels in motion)

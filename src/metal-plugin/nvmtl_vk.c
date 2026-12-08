@@ -739,6 +739,15 @@ static int nvmtl_vk_initialize(void)
         setenv("NVRM_FLUSH_TIMEOUT_MS", budget, 1);
         nvlog("vk: GPU wait budget %s ms for %s (WindowServer keeps 5000 - a frozen desktop is worse than a dropped frame)", budget, getprogname());
     }
+    // An inherited MESA_SHADER_CACHE_DIR this process cannot write is dropped: loginwindow (no writable HOME) sets the
+    // fallback below for itself, and every login item it starts (Steam, so every Steam game) inherited root's directory -
+    // Mesa then printed "Failed to create ... for shader cache (Permission denied)---disabling" and recompiled every
+    // pipeline at every start (Rise of the Tomb Raider: 1-2 fps for minutes, each launch; 2026-12-07).
+    { const char *mc = getenv("MESA_SHADER_CACHE_DIR");
+      if (mc && *mc && access(mc, W_OK) != 0 && mkdir(mc, 0700) != 0) {
+          nvlog("vk: inherited MESA_SHADER_CACHE_DIR %s is not writable by %s - dropped, Mesa uses its default", mc, getprogname());
+          unsetenv("MESA_SHADER_CACHE_DIR");
+      } }
     if (!getenv("MESA_SHADER_CACHE_DIR") && !getenv("XDG_CACHE_HOME") && !getenv("NVMTL_NO_MESA_CACHE_DIR")) {
         const char *home = getenv("HOME");
         if (!home || access(home, W_OK) != 0) {
@@ -4712,7 +4721,7 @@ int nvmtl_vk_cmd_dispatch_sass(nvk_cmdbuf *c,
     return 0;
 }
 
-void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tgIn[3])
+static void nvmtl_vk_cmd_dispatch_threads_i(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tgIn[3])
 {
     uint32_t tg[3], groups[3];
     for (int d = 0; d < 3; d++) { if (!tgIn[d] || !threads[d]) return; tg[d] = tgIn[d]; groups[d] = (threads[d] + tg[d] - 1) / tg[d]; }
@@ -4761,7 +4770,7 @@ void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_
         }
     }
 }
-void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off, const uint32_t tgIn[3])
+static void nvmtl_vk_cmd_dispatch_indirect_tg_i(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off, const uint32_t tgIn[3])
 {
     uint32_t tg[3], g[3] = { 0, 0, 0 };
     for (int d = 0; d < 3; d++) { if (!tgIn[d]) return; tg[d] = tgIn[d]; }
@@ -4782,7 +4791,7 @@ void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffe
     pvkCmdPushConstants(c->cb, (VkPipelineLayout)p->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, NVMTL_DISPATCH_PC_BYTES, pc);
     pvkCmdDispatchIndirect(c->cb, (VkBuffer)b->buf, off);
 }
-void nvmtl_vk_cmd_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t gy, uint32_t gz)
+static void nvmtl_vk_cmd_dispatch_i(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t gy, uint32_t gz)
 {
     pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)p->pipe);
     VkDescriptorSet s[3] = { nvmtl_snapshot_set_t(c, 0, p->stex_hi[0], p->tbany ? p->tbm[0] : NULL),
@@ -5860,6 +5869,30 @@ int nvmtl_pt_armed(void)
         if (access("/tmp/nvmtl-passtime-request", F_OK) == 0) { unlink("/tmp/nvmtl-passtime-request"); g_pt_left = 400; nvlog("passtime: ARMED for 400 passes"); } }
     return g_pt_left > 0;
 }
+// Pass timer (/tmp/nvmtl-passtime-request) also brackets compute dispatches made outside a render pass, as a row with
+// fmt 9999, w x h = the thread grid (0x0 for an indirect dispatch) and fs = the low 32 bits of the pipeline's address:
+// Rise of the Tomb Raider spent ~550 ms of GPU time per frame between two render passes (2026-12-07).
+static void nvmtl_pt_compute_begin(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t w, uint32_t h)
+{
+    if (!c || c->in_rp || c->pt_open || c->pt_n >= 128 || !g_timestamp_bits || !nvmtl_pt_armed()) return;
+    if (!c->pt_pool) { VkQueryPoolCreateInfo qi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_TIMESTAMP, 256, 0 };
+        VkQueryPool qp; if (pvkCreateQueryPool(g_dev, &qi, NULL, &qp) == VK_SUCCESS) { pvkCmdResetQueryPool(c->cb, qp, 0, 256); c->pt_pool = (void *)qp; } }
+    if (!c->pt_pool) return;
+    pvkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, (VkQueryPool)c->pt_pool, 2 * c->pt_n);
+    c->pt_w[c->pt_n] = w; c->pt_h[c->pt_n] = h; c->pt_f[c->pt_n] = 9999u; c->pt_open = 2;
+    memset(c->pt_fs[c->pt_n], 0, sizeof c->pt_fs[c->pt_n]); c->pt_fs[c->pt_n][0] = (uint32_t)(uintptr_t)p;
+}
+static void nvmtl_pt_compute_end(nvk_cmdbuf *c)
+{
+    if (!c || c->pt_open != 2 || !c->pt_pool) return;
+    pvkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, (VkQueryPool)c->pt_pool, 2 * c->pt_n + 1); c->pt_n++; c->pt_open = 0; g_pt_left--;
+}
+void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tgIn[3])
+{ nvmtl_pt_compute_begin(c, p, threads[0], threads[1]); nvmtl_vk_cmd_dispatch_threads_i(c, p, threads, tgIn); nvmtl_pt_compute_end(c); }
+void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off, const uint32_t tgIn[3])
+{ nvmtl_pt_compute_begin(c, p, 0, 0); nvmtl_vk_cmd_dispatch_indirect_tg_i(c, p, b, off, tgIn); nvmtl_pt_compute_end(c); }
+void nvmtl_vk_cmd_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t gy, uint32_t gz)
+{ nvmtl_pt_compute_begin(c, p, gx, gy); nvmtl_vk_cmd_dispatch_i(c, p, gx, gy, gz); nvmtl_pt_compute_end(c); }
 void nvmtl_vk_cmd_end_render(nvk_cmdbuf *c) {
     pvkCmdEndRenderPass(c->cb); c->in_rp = 0;
     if (c->pt_open && c->pt_pool) { pvkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, (VkQueryPool)c->pt_pool, 2 * c->pt_n + 1); c->pt_n++; c->pt_open = 0; g_pt_left--; }
@@ -6855,12 +6888,14 @@ void nvmtl_vk_cmd_draw_indexed_indirect(nvk_cmdbuf *c, nvk_buffer *idx, size_t i
     if (c->nobind) return;
     NVMTL_SEMU_DRAW(c, pvkCmdDrawIndexedIndirect(c->cb, (VkBuffer)b->buf, off, 1, 0));
 }
-void nvmtl_vk_cmd_dispatch_indirect(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off)
+static void nvmtl_vk_cmd_dispatch_indirect_i(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off)
 {
     pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)p->pipe);
     if (c->nobind) return;
     pvkCmdDispatchIndirect(c->cb, (VkBuffer)b->buf, off);
 }
+void nvmtl_vk_cmd_dispatch_indirect(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off)
+{ nvmtl_pt_compute_begin(c, p, 0, 0); nvmtl_vk_cmd_dispatch_indirect_i(c, p, b, off); nvmtl_pt_compute_end(c); }
 
 void nvmtl_vk_cmd_barrier(nvk_cmdbuf *c)
 {

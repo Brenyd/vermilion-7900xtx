@@ -4,9 +4,9 @@
 
 // ---- scanout selectors (9..14), see PhxBringup::scanAcquire ----------------------------------------------------
 void IOAccelPhxNativeClient::scanUnbind() {
-    for (uint32_t h = 1; h < PHXN_MAX_BOS; h++) {
+    for (uint32_t h = 1; h < bosTop; h++) {
         if (!bos[h].scanSlot) continue;
-        for (int i = 0; i < kMaxMaps; i++)
+        for (int i = 0; i < mapsTop; i++)
             if (maps[i].used && maps[i].handle == h && vmid)
                 bos[h].vram ? owner->vmMapVram(vmid, maps[i].va, bos[h].vramOff + maps[i].off, maps[i].size)   // b135
                             : owner->vmMap(vmid, maps[i].va, bos[h].md, maps[i].off, maps[i].size);
@@ -48,7 +48,7 @@ IOReturn IOAccelPhxNativeClient::doScan(uint32_t selector, IOExternalMethodArgum
         b->scanSlot = slot + 1;
         b->scanVram = vramOff;
         // what is already mapped of this BO now reaches the slot's VRAM; later maps take the same path (doGemVa)
-        for (int i = 0; i < kMaxMaps && r == kIOReturnSuccess; i++)
+        for (int i = 0; i < mapsTop && r == kIOReturnSuccess; i++)
             if (maps[i].used && maps[i].handle == reg.handle && vmid)
                 r = owner->vmMapVram(vmid, maps[i].va, vramOff + maps[i].off, maps[i].size);
         IOLog("PhxBringup: scanout slot %u = BO %u (%llu bytes) at VRAM 0x%llx, MC 0x%llx%s\n", slot, reg.handle, b->size, vramOff, mc,

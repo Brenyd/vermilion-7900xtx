@@ -102,7 +102,9 @@ static constexpr uint64_t kVramPoolLo = 1024ull << 20, kVramPoolTopKeep = 512ull
 static inline uint64_t hiTotal() { return gVramBo && gVramPool ? gVramPoolBytes : kHiTotal; }
 static constexpr uint64_t kVaMask = (1ull << 48) - 1;
 static constexpr IOByteCount kFbAperMapMax = 512ull << 20;   // navi31: BAR0 window mapped into the kernel
-static constexpr int kMaxMaps = 4096;
+static constexpr int kMaxMaps = 1 << 20;   // b137: hard ceiling; the per-client table grows on demand (was a fixed 4096)
+static constexpr uint32_t kTabInit = 4096; // b137: first size of a client's BO and map tables, doubled when full
+static volatile SInt32 gTabGrows[2];        // b137: BO / map table doublings, all clients (debug.phxvm)
 
 static bool vaCanonical(uint64_t va) {
     uint64_t top = va >> 47;
