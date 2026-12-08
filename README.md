@@ -127,6 +127,10 @@ and real loops instead of a whole-function state machine for compute shaders the
 declines (two light-culling kernels took 405 ms and 141 ms per frame in that form). No frame rate was recorded
 after the fix.
 
+Total War: WARHAMMER II (Feral, Metal) now starts and loads a campaign. It needed a Steam start-up workaround that is
+not a driver matter ([`tools/gamefix`](tools/gamefix)) and Mesa patch 0021, which stops every small allocation from
+taking 256 KiB of GPU address space. Details for both games: [docs/XTX.md](docs/XTX.md).
+
 ## Trying the pieces
 
 Build and install as upstream describes ([docs/BUILD.md](docs/BUILD.md), [docs/INSTALL.md](docs/INSTALL.md)), then

@@ -132,6 +132,18 @@ The last one was found with the plugin's pass timer, which now also times comput
 `touch /tmp/nvmtl-passtime-request` while the app is in front, then read `$TMPDIR/nvmtl-passtime-<pid>.log`. No frame
 rate was recorded after the fix; the game went from unplayable to playable.
 
+### Games: what Total War: WARHAMMER II needed
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Crash before any window (`EXC_GUARD`, `INVALID_RIGHT` on a Mach port) | Not the driver. The game's bundled `libsteam_api.dylib` deallocates port rights it does not own inside `SteamAPI_Init`; macOS 26 kills a hardened process for it. The game refuses a modified copy of the library | [`tools/gamefix`](../tools/gamefix): `steamportfix.dylib` interposes `mach_port_deallocate` and drops those calls. Steam launch option: `/path/to/steamfix-launch.sh %command%` (Steam passes the `.app`, and rejects a bare `VAR=value %command%` with "OS Error 260") |
+| Crash loading a campaign (`newBufferWithLength` fails, `debug.phxvm` shows `ctx tables 4096/4096`) | RADV placed every allocation on 256 KiB of address space; 35,000 small buffers need more than a context's 4,096 leaf page tables (8 GiB of span) | Mesa patch 0021: an allocation smaller than the alignment takes its own size rounded up to a power of two. `RADV_DARWIN_VA_ALIGN_FULL=1` restores the old placement |
+
+`debug.phxpt_reclaim=1` was tried first and did not help: the buffers were live, not freed.
+
+Build the helper with `cc -dynamiclib -arch x86_64 -O2 -o steamportfix.dylib steamportfix.c && codesign -f -s - steamportfix.dylib`
+and keep it beside `steamfix-launch.sh`.
+
 ## 6. Switching things on
 
 Install as [INSTALL.md](INSTALL.md) describes. The boot daemon reads these extra flag files from `~/gpu`:
